@@ -13,7 +13,7 @@
 | TouchGAL Metadata Provider | https://www.touchgal.ink/ | `TouchgalMetadata_af145bc3-1883-4933-a1d7-d5124de2cccd` | 同名文件夹 | `TouchgalMetadata.dll` |
 
 - 目标框架：.NET Framework 4.6.2（与 Playnite 10.51 一致），不依赖任何第三方 DLL，5 个插件各自独立、可单独启用/停用。
-- 当前版本 **v1.0**。目标 SDK 为 Playnite 6.15.0（Playnite 10.x 兼容）。v1.0 是首个正式版（后续版本按 1.1、1.2 递增），也是稳定性、匹配准确性与安全修复专版：修复了标题相似度误匹配、链接 ID 劫持、平台映射丢失/错标、VNDB 死链、R18 开关失效、限流重试风暴、超时静默失败、设置取消不生效和选择窗口内存暴涨等问题。四个免 Token 站点已做真实线上全链路验证，TouchGAL 需自备 API Token 且当前网络可访问其开发者 API 域名。详细变更见 [docs/release-notes-v1.0.md](docs/release-notes-v1.0.md)。图标取自各站点自己的网站图标；设置界面与「手动选择」窗口为暗色主题，**支持中文 / English 切换**。
+- 当前版本 **v1.0**。目标 SDK 为 Playnite 6.15.0（Playnite 10.x 兼容）。v1.0 是首个正式版，也是稳定性、匹配准确性与安全修复专版：修复了标题相似度误匹配、链接 ID 劫持、平台映射丢失/错标、VNDB 死链、R18 开关失效、限流重试风暴、超时静默失败、设置取消不生效和选择窗口内存暴涨等问题。四个免 Token 站点已做真实线上全链路验证，TouchGAL 需自备 API Token 且当前网络可访问其开发者 API 域名。详细变更见 [docs/release-notes-v1.0.md](docs/release-notes-v1.0.md)。图标取自各站点自己的网站图标；设置界面与「手动选择」窗口为暗色主题，**支持中文 / English 切换**。
 
 ## 安装
 
