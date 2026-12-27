@@ -2,7 +2,7 @@
 
 # Galgame 资料数据来源插件（Playnite Metadata Provider ×5）
 
-<p align="center"><a href="https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest"><b>⬇ 点击前往最新下载页（.pext 安装包，下载后直接拖入 Playnite 安装）</b></a></p>
+
 
 为 Playnite 新增 5 个「资料数据来源」插件，分别从下列目前 **没有 Playnite 插件** 的站点抓取元数据：
 
