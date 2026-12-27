@@ -1,6 +1,8 @@
-﻿<p align="center"><b>简体中文</b> | <a href="./README.en.md">English</a></p>
+﻿﻿<p align="center"><b>简体中文</b> | <a href="./README.en.md">English</a></p>
 
 # Galgame 资料数据来源插件（Playnite Metadata Provider ×5）
+
+<p align="center"><a href="https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest"><b>⬇ 点击前往最新下载页（.pext 安装包，下载后直接拖入 Playnite 安装）</b></a></p>
 
 为 Playnite 新增 5 个「资料数据来源」插件，分别从下列目前 **没有 Playnite 插件** 的站点抓取元数据：
 
@@ -17,12 +19,12 @@
 
 ## 安装
 
-**方式一：用 .pext 安装包（推荐）**
+**方式一：下载后直接把 `.pext` 拖进 Playnite（推荐）**
 
-1. 打开 `releases\` 目录，下载 5 个 `.pext` 文件（或者只需要其中几个）。
-2. Playnite → 主菜单 → **附加组件** → **安装附加组件** → 选择 `.pext` 文件。
-3. 重启 Playnite，在 **设置 → 元数据** 的「来源」列表里就能看到这 5 个来源。
-
+1. 打开 **最新下载页**：[GitHub Releases 最新下载页](https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest)，下载页面下方的 5 个 `.pext` 文件（只需要其中几个就只下那几个）。
+2. **直接把 `.pext` 文件拖拽到桌面上的 Playnite 窗口里松开**，Playnite 会自动识别安装包并弹出确认提示，点击确认即可安装。
+   - 也可以走菜单：Playnite → 主菜单 → **附加组件** → **安装附加组件** → 选择 `.pext` 文件，效果相同。
+3. 安装后重启 Playnite，在 **设置 → 元数据** 的「来源」列表里就能看到这 5 个来源。
 **方式二：手动复制**
 
 把 `dist\<插件名>_<Guid>\` 整个文件夹复制到 `%APPDATA%\Playnite\Extensions\`，重启 Playnite。
@@ -48,14 +50,14 @@
 
 - **窗口外观**：暗色主题（`#1B1C1F` 底色、自绘标题栏、可拖动/可缩放），1000×700，不影响 Playnite 自身主题。
 
-| Hikarinagi（banner + 截图） | Kungal（banner + 整组 CG，共 26 张） |
+| Hikarinagi（搜索「月姬」：4 张背景图） | Kungal（搜索「月姬」：10 张背景图） |
 | --- | --- |
 | ![Hikarinagi 选择窗口](docs/picker-dark-hikarinagi.png) | ![Kungal 选择窗口](docs/picker-dark-kungal.png) |
 
 
 - **左侧候选列表**：显示该站点按游戏名搜到的全部结果（封面缩略图、标题、副标题、开发商/年份、与你游戏名的匹配度）。匹配度最高的那个会预先选中。
 - **右侧背景图**：选中左栏条目后，插件会去取该条目的详情，并把 **全部背景图**（banner + 所有截图，通常 1920×1080）以缩略图铺开。点任意一张即选中（蓝色加粗边框），Playnite 的「背景图片」字段就会用这张；取消勾选「下载背景图」则不下载背景，只取文字和封面。
-  - 各站背景图数量：Kungal 最多（`include=screenshots` 会带回整组 CG，例如《千恋＊万花》25 张）、Hikarinagi 与 Shionlib 为 5 张左右、TouchGAL 与 Ymgal 官方接口只返回单张竖版封面、没有截图，背景字段留空。TouchGAL 搜索接口只返回名称和 ID，左栏候选的封面与开发商/年份会在选中该候选并加载详情后自动补齐显示。
+  - 各站背景图数量：Kungal 最多（`include=screenshots` 会带回整组 CG，例如《月姬》可带回 10 张背景图）、Hikarinagi 与 Shionlib 为 5 张左右、TouchGAL 与 Ymgal 官方接口只返回单张竖版封面、没有截图，背景字段留空。TouchGAL 搜索接口只返回名称和 ID，左栏候选的封面与开发商/年份会在选中该候选并加载详情后自动补齐显示。
   - 注意：Playnite 的「下载元数据」对话框里要 **勾选「背景图片」字段**，否则它根本不会向插件索取背景图，你选的这张也就不会写入。
 - **跳过这个来源**：本次刮削该来源不提供任何数据（不会报错、不会乱填）。
 - 如果你已经在游戏的「链接」里放了该站点的页面地址，插件会**按 ID 精确命中，并把该条目排在候选首位自动选中**，但窗口依旧会弹出，方便你核对后再确认（v0.4 起；旧版是命中链接就直接跳过弹窗）。

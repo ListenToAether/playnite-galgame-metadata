@@ -1,6 +1,8 @@
-﻿<p align="center"><a href="./README.md">简体中文</a> | <b>English</b></p>
+﻿﻿<p align="center"><a href="./README.md">简体中文</a> | <b>English</b></p>
 
 # Galgame metadata providers for Playnite (5 plugins)
+
+<p align="center"><a href="https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest"><b>⬇ Go to the latest download page (.pext packages - just drag & drop into Playnite)</b></a></p>
 
 Five Playnite **metadata provider** plugins that pull data from sites which currently have **no Playnite plugin at all**:
 
@@ -17,12 +19,12 @@ Five Playnite **metadata provider** plugins that pull data from sites which curr
 
 ## Installation
 
-**Option 1: `.pext` package (recommended)**
+**Option 1: Drag & drop the `.pext` into Playnite (recommended)**
 
-1. Open the `releases\` folder and download the five `.pext` files (or only the ones you need).
-2. In Playnite: main menu → **Add-ons** → **Install add-on** → pick the `.pext` file.
-3. Restart Playnite; the five sources appear under **Settings → Metadata → Sources**.
-
+1. Open the **latest download page**: [Latest GitHub Release](https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest) and download the five `.pext` files below (or only the ones you need).
+2. **Drag the `.pext` file(s) directly onto your Playnite desktop window and release** — Playnite will recognize the add-on and show an install prompt; click confirm to install.
+   - Alternatively use the menu: Playnite → **Add-ons** → **Install add-on from file** → pick the `.pext` file.
+3. Restart Playnite when prompted; the sources appear under **Settings → Metadata → Sources**.
 **Option 2: copy by hand**
 
 Copy the whole `dist\<PluginName>_<Guid>\` folder into `%APPDATA%\Playnite\Extensions\` and restart Playnite.
@@ -48,7 +50,7 @@ This is the VNDB Nexus style workflow. It is on by default ("Confirm the match a
 
 - **Window**: dark theme (`#1B1C1F` background, custom title bar, draggable and resizable), 1000×700, independent of the Playnite theme.
 
-| Hikarinagi (banner + screenshots) | Kungal (banner + full CG set, 26 images) |
+| Hikarinagi (searching "月姬" / Tsukihime: 4 backgrounds) | Kungal (searching "月姬" / Tsukihime: 10 backgrounds) |
 | --- | --- |
 | ![Hikarinagi picker](docs/picker-dark-hikarinagi.png) | ![Kungal picker](docs/picker-dark-kungal.png) |
 
