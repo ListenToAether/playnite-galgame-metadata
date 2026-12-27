@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
     Downloads each data source's own site icon and turns it into a 128x128 PNG
     used as the Playnite extension icon (assets\icons\<Site>.png).

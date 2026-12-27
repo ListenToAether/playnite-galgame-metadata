@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Playnite.SDK;
 using Playnite.SDK.Plugins;
 using GalgameMetadata.Playnite;
@@ -24,8 +24,8 @@ namespace GalgameMetadata.Touchgal
 
         public override OnDemandMetadataProvider GetMetadataProvider(MetadataRequestOptions options)
         {
-            var source = Source as TouchgalSource;
-            if (source != null) source.ApiToken = Settings.TouchgalApiToken;
+            // The API token is passed per-request via FetchOptions.ApiToken (from Settings.TouchgalApiToken)
+            // rather than mutating the shared TouchgalSource singleton here, avoiding concurrency races.
             return base.GetMetadataProvider(options);
         }
     }

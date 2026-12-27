@@ -1,35 +1,76 @@
-$ErrorActionPreference = 'Stop'
-$base     = Split-Path -Parent $PSScriptRoot
-$toolRoot = Join-Path $env:TEMP 'galtool\x'
-$csc      = Join-Path $toolRoot 'roslyn2\tasks\net472\csc.exe'
-$refs     = Join-Path $toolRoot 'refs\build\.NETFramework\v4.6.2'
-$outDir   = Join-Path $base 'tools\probe'
-if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+    Builds tools\Probe.cs into Probe.exe (metadata provider probe with Playnite.SDK + WPF).
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputDir,
+    [string]$CscPath,
+    [string]$ReferenceDir,
+    [string]$PlayniteDir,
+    [string]$PlayniteSdk
+)
 
-$frameworkRefs = Get-ChildItem $refs -Filter *.dll |
-    Where-Object { $_.Name -notin @('System.EnterpriseServices.Wrapper.dll', 'System.EnterpriseServices.Thunk.dll') } |
-    Select-Object -ExpandProperty FullName
+$ErrorActionPreference = 'Stop'
+
+$base = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'common-env.ps1')
+
+if (-not $OutputDir) { $OutputDir = Join-Path $base 'tools\probe' }
+if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
+$outDir = (Resolve-Path -LiteralPath $OutputDir).ProviderPath
+
+$compiler = Get-CSharpCompiler -CscPath $CscPath -ProjectRoot $base
+$sdkPath = Get-PlayniteSdkPath -PlayniteSdk $PlayniteSdk -PlayniteDir $PlayniteDir -ProjectRoot $base
+$frameworkRefs = @(Get-FrameworkReferences -ReferenceDir $ReferenceDir)
+
+Write-Host "Compiler ($($compiler.Kind)): $($compiler.ExePath) (/langversion:$($compiler.LangVersion))" -ForegroundColor Cyan
+Write-Host "Playnite.SDK.dll: $sdkPath" -ForegroundColor Cyan
+Write-Host "Output directory: $outDir" -ForegroundColor Cyan
 
 $sources = @()
-$sources += Join-Path $base 'src\Shared\MiniJson.cs'
-$sources += Join-Path $base 'src\Shared\Common.cs'
-$sources += Join-Path $base 'src\Shared\Sources.cs'
-$sources += Join-Path $base 'src\Shared\PlayniteSupport.cs'
-$sources += Join-Path $base 'src\Shared\Picker.cs'
-$sources += Join-Path $base 'src\Shared\Strings.cs'
-foreach ($site in @('Ymgal','Kungal','Hikarinagi','Shionlib','Touchgal'))
-{
-    $sources += Get-ChildItem (Join-Path $base "src\$site") -Filter '*Source.cs' | Select-Object -ExpandProperty FullName
+foreach ($name in @('Common.cs', 'MiniJson.cs', 'Sources.cs', 'PlayniteSupport.cs', 'Picker.cs', 'Strings.cs')) {
+    $p = Join-Path $base ('src\Shared\' + $name)
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Required shared source not found: $p" }
+    $sources += $p
 }
-$sources += Join-Path $base 'tools\Probe.cs'
+foreach ($site in @('Ymgal', 'Kungal', 'Hikarinagi', 'Shionlib', 'Touchgal')) {
+    $siteDir = Join-Path $base "src\$site"
+    $siteSources = @(Get-ChildItem -LiteralPath $siteDir -Filter '*Source.cs' -File -ErrorAction Stop | Select-Object -ExpandProperty FullName)
+    if ($siteSources.Count -eq 0) { throw "No *Source.cs found in $siteDir" }
+    $sources += $siteSources
+}
+$mainSource = Join-Path $base 'tools\Probe.cs'
+if (-not (Test-Path -LiteralPath $mainSource -PathType Leaf)) { throw "Probe entry point not found: $mainSource" }
+$sources += $mainSource
 
 $out = Join-Path $outDir 'Probe.exe'
-$arguments = @('/nologo', '/target:exe', '/platform:anycpu', '/nostdlib+', '/langversion:7.3', '/optimize+', "/out:$out")
+$arguments = @($compiler.ArgumentsPrefix) + @(
+    '/nologo', '/target:exe', '/platform:anycpu', '/nostdlib+',
+    "/langversion:$($compiler.LangVersion)", '/optimize+',
+    '/utf8output', "/out:$out"
+)
 foreach ($reference in $frameworkRefs) { $arguments += "/r:$reference" }
-$arguments += '/r:D:\playnite\Playnite.SDK.dll'
+$arguments += "/r:$sdkPath"
 $arguments += $sources
 
-& $csc @arguments
-if ($LASTEXITCODE -ne 0) { throw 'Probe build failed' }
-Copy-Item 'D:\playnite\Playnite.SDK.dll' $outDir -Force
-Write-Host "Probe built: $out" -ForegroundColor Green
+$result = Invoke-GalNative -FilePath $compiler.ExePath -Arguments $arguments -WorkingDirectory $base -TimeoutSec 300
+if ($result.ExitCode -ne 0) {
+    Write-Host $result.Output -ForegroundColor Red
+    throw "Probe build failed (compiler exit code $($result.ExitCode))."
+}
+if ($result.Output) { Write-Host $result.Output -ForegroundColor DarkGray }
+if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Compiler reported success but output missing: $out" }
+
+# Copy Playnite.SDK.dll next to Probe.exe unless source and destination are the same file.
+$destSdk = Join-Path $outDir 'Playnite.SDK.dll'
+$sdkFull = (Resolve-Path -LiteralPath $sdkPath).ProviderPath
+$destFull = [System.IO.Path]::GetFullPath($destSdk)
+if ($sdkFull -ne $destFull) {
+    Copy-Item -LiteralPath $sdkFull -Destination $destFull -Force
+}
+
+# Verify assembly can be loaded without locking files on disk.
+$verifyAsm = [Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($out))
+Write-Host "Probe built and verified (loadable): $out  [$($verifyAsm.FullName)]" -ForegroundColor Green

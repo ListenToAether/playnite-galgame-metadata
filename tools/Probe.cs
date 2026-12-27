@@ -1,6 +1,7 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using GalgameMetadata.Playnite;
@@ -18,12 +19,12 @@ namespace GalgameMetadata.Tools
 {
     internal sealed class ConsoleLogger : ILogger
     {
-        public void Info(string message) { }
-        public void Info(Exception exception, string message) { }
+        public void Info(string message) { Console.WriteLine("  LOG INFO: " + message); }
+        public void Info(Exception exception, string message) { Console.WriteLine("  LOG INFO: " + message + " :: " + exception.Message); }
         public void Debug(string message) { }
         public void Debug(Exception exception, string message) { }
-        public void Warn(string message) { }
-        public void Warn(Exception exception, string message) { }
+        public void Warn(string message) { Console.WriteLine("  LOG WARN: " + message); }
+        public void Warn(Exception exception, string message) { Console.WriteLine("  LOG WARN: " + message + " :: " + exception.Message); }
         public void Error(string message) { Console.WriteLine("  LOG ERROR: " + message); }
         public void Error(Exception exception, string message) { Console.WriteLine("  LOG ERROR: " + message + " :: " + exception.Message); }
         public void Trace(string message) { }
@@ -36,7 +37,7 @@ namespace GalgameMetadata.Tools
         {
             Console.OutputEncoding = System.Text.Encoding.UTF8;
             var query = args.Length > 0 ? args[0] : "千恋＊万花";
-            var linkUrl = args.Length > 1 ? args[1] : null;
+            var linkUrl = args.Length > 1 && !string.IsNullOrEmpty(args[1]) && args[1] != "-" ? args[1] : null;
             var only = args.Length > 2 ? args[2] : null;
 
             var game = new Game { Name = query };
@@ -48,6 +49,10 @@ namespace GalgameMetadata.Tools
             var options = new MetadataRequestOptions(game, false);
             var fieldArgs = new GetMetadataFieldArgs();
 
+            string localToken = TryReadLocalPlayniteToken("af145bc3-1883-4933-a1d7-d5124de2cccd", "TouchgalApiToken");
+            if (string.IsNullOrWhiteSpace(localToken))
+                localToken = Environment.GetEnvironmentVariable("TOUCHGAL_API_TOKEN");
+
             var sources = new ISiteSource[]
             {
                 new YmgalSource(),
@@ -58,13 +63,26 @@ namespace GalgameMetadata.Tools
             };
 
             var settings = new PluginSettings();
+            settings.TouchgalApiToken = localToken;
+            settings.AskManualSelection = false; // probe runs non-interactively (api is null)
             var logger = new ConsoleLogger();
             var failed = 0;
+            var matchedCount = 0;
+            var skipped = 0;
 
             foreach (var source in sources)
             {
                 if (only != null && !string.Equals(only, source.SiteKey, StringComparison.OrdinalIgnoreCase)) continue;
+                matchedCount++;
                 Console.WriteLine("=== " + source.SiteKey + " ===");
+
+                if (string.Equals(source.SiteKey, "Touchgal", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(localToken))
+                {
+                    Console.WriteLine("  SKIPPED: TouchGAL needs an API token (configure in Playnite or set TOUCHGAL_API_TOKEN).");
+                    skipped++;
+                    continue;
+                }
+
                 var provider = new SiteProvider(source, settings, options, null, logger);
                 try
                 {
@@ -73,6 +91,14 @@ namespace GalgameMetadata.Tools
                     watch.Stop();
                     Console.WriteLine("  name        : " + name);
                     Console.WriteLine("  elapsed     : " + watch.ElapsedMilliseconds + " ms");
+
+                    // SiteProvider.Load catches scrape errors and returns null; verify we actually got data!
+                    if (string.IsNullOrWhiteSpace(name))
+                    {
+                        failed++;
+                        Console.WriteLine("  FAILED: provider returned no Name (scraping failed; see LOG ERROR above).");
+                        continue;
+                    }
 
                     var tags = provider.GetTags(fieldArgs);
                     Console.WriteLine("  tags        : " + Join(tags));
@@ -84,7 +110,8 @@ namespace GalgameMetadata.Tools
                     Console.WriteLine("  age         : " + Join(provider.GetAgeRatings(fieldArgs)));
                     Console.WriteLine("  score       : " + provider.GetCommunityScore(fieldArgs));
                     Console.WriteLine("  release     : " + FormatDate(provider.GetReleaseDate(fieldArgs)));
-                    var links = provider.GetLinks(fieldArgs).ToList();
+                    var linksRaw = provider.GetLinks(fieldArgs);
+                    var links = linksRaw == null ? new List<Link>() : linksRaw.ToList();
                     Console.WriteLine("  links (" + links.Count + ")   : " + string.Join(" | ", links.Select(l => l.Name + "=" + l.Url)));
 
                     var cover = provider.GetCoverImage(fieldArgs);
@@ -94,6 +121,7 @@ namespace GalgameMetadata.Tools
                     var description = provider.GetDescription(fieldArgs);
                     Console.WriteLine("  description : " + (description == null ? "(null)" : description.Length + " chars, " +
                         (description.Contains('\n') ? "multi-line" : "single-line")));
+                    Console.WriteLine("  RESULT      : OK");
                 }
                 catch (Exception ex)
                 {
@@ -107,7 +135,30 @@ namespace GalgameMetadata.Tools
                 Console.WriteLine();
             }
 
-            return failed;
+            Console.WriteLine(string.Format("Summary: {0} passed, {1} skipped, {2} failed.", matchedCount - skipped - failed, skipped, failed));
+            if (only != null && matchedCount == 0)
+            {
+                Console.WriteLine("No source matched --only filter '" + only + "'.");
+                return 2;
+            }
+            return failed == 0 ? 0 : 1;
+        }
+
+        private static string TryReadLocalPlayniteToken(string pluginId, string propertyName)
+        {
+            try
+            {
+                string roam = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string path = Path.Combine(roam, "Playnite", "ExtensionsData", pluginId, "config.json");
+                if (!File.Exists(path)) return null;
+                JsonValue root;
+                if (!JsonValue.TryParse(File.ReadAllText(path), out root)) return null;
+                return J.Str(root, propertyName);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static string Join(IEnumerable<MetadataProperty> values)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,24 +15,27 @@ using GalgameMetadata.Shared;
 
 namespace GalgameMetadata.Playnite
 {
-    /// <summary>Settings shared by all five metadata plugins.</summary>
+    /// <summary>
+    /// Settings shared by all five metadata plugins. Implements IEditableObject properly:
+    /// edits only change in-memory values; BeginEdit snapshots, EndEdit persists via the host callback,
+    /// and CancelEdit restores the snapshot (so Playnite's Cancel / close-window actually reverts).
+    /// </summary>
     public class PluginSettings : ISettings
     {
-        /// <summary>"zh" or "en" - language of the plugin UI (settings window, picker, notifications).</summary>
         public string UiLanguage { get; set; }
-        /// <summary>"chinese" or "original".</summary>
         public string TitleLanguage { get; set; }
-        /// <summary>"chinese" or "original".</summary>
         public string DescriptionLanguage { get; set; }
         public bool IncludeNsfwResults { get; set; }
         public bool DownloadCover { get; set; }
         public bool DownloadScreenshots { get; set; }
         public int MaxTags { get; set; }
         public bool AcceptBestGuess { get; set; }
-        /// <summary>Ask the user to confirm the match and pick a background image before downloading.</summary>
         public bool AskManualSelection { get; set; }
-        /// <summary>Personal API token, only used by the TouchGAL provider.</summary>
         public string TouchgalApiToken { get; set; }
+
+        // Private fields are ignored by Playnite's JSON serializer (which serializes public members only).
+        private PluginSettings _snapshot;
+        private Action _saveAction;
 
         public PluginSettings()
         {
@@ -45,26 +48,88 @@ namespace GalgameMetadata.Playnite
             MaxTags = 0;
             AcceptBestGuess = false;
             AskManualSelection = true;
+            TouchgalApiToken = null;
+        }
+
+        internal void SetSaveAction(Action saveAction)
+        {
+            _saveAction = saveAction;
         }
 
         public bool VerifySettings(out List<string> issues)
         {
             issues = new List<string>();
-            if (MaxTags < 0) MaxTags = 0;
-            if (MaxTags > 100) MaxTags = 100;
+            NormalizeValues();
             return true;
         }
 
         public void BeginEdit()
         {
+            _snapshot = CopyValuesToNew();
         }
 
         public void EndEdit()
         {
+            _snapshot = null;
+            NormalizeValues();
+            L.Ui = UiLanguage;
+            InvokeSave();
         }
 
         public void CancelEdit()
         {
+            if (_snapshot != null)
+            {
+                CopyValuesFrom(_snapshot);
+                _snapshot = null;
+            }
+            L.Ui = UiLanguage;
+        }
+
+        private void InvokeSave()
+        {
+            if (_saveAction == null) return;
+            try
+            {
+                _saveAction();
+            }
+            catch
+            {
+                // Saving is best-effort; Playnite may also persist settings itself.
+            }
+        }
+
+        private void NormalizeValues()
+        {
+            if (!string.Equals(UiLanguage, "en", StringComparison.OrdinalIgnoreCase)) UiLanguage = "zh";
+            else UiLanguage = "en";
+            if (!string.Equals(TitleLanguage, "original", StringComparison.OrdinalIgnoreCase)) TitleLanguage = "chinese";
+            else TitleLanguage = "original";
+            if (!string.Equals(DescriptionLanguage, "original", StringComparison.OrdinalIgnoreCase)) DescriptionLanguage = "chinese";
+            else DescriptionLanguage = "original";
+            if (MaxTags < 0) MaxTags = 0;
+            if (MaxTags > 100) MaxTags = 100;
+        }
+
+        private PluginSettings CopyValuesToNew()
+        {
+            var copy = new PluginSettings();
+            copy.CopyValuesFrom(this);
+            return copy;
+        }
+
+        private void CopyValuesFrom(PluginSettings other)
+        {
+            UiLanguage = other.UiLanguage;
+            TitleLanguage = other.TitleLanguage;
+            DescriptionLanguage = other.DescriptionLanguage;
+            IncludeNsfwResults = other.IncludeNsfwResults;
+            DownloadCover = other.DownloadCover;
+            DownloadScreenshots = other.DownloadScreenshots;
+            MaxTags = other.MaxTags;
+            AcceptBestGuess = other.AcceptBestGuess;
+            AskManualSelection = other.AskManualSelection;
+            TouchgalApiToken = other.TouchgalApiToken;
         }
 
         public FetchOptions ToFetchOptions()
@@ -77,7 +142,8 @@ namespace GalgameMetadata.Playnite
                 MaxTags = MaxTags,
                 DownloadCover = DownloadCover,
                 DownloadScreenshots = DownloadScreenshots,
-                AcceptBestGuess = AcceptBestGuess
+                AcceptBestGuess = AcceptBestGuess,
+                ApiToken = TouchgalApiToken
             };
         }
     }
@@ -104,6 +170,7 @@ namespace GalgameMetadata.Playnite
         public SettingsView(PluginSettings settings, string siteName, string siteUrl, bool showApiToken, Action save)
         {
             _save = save;
+            if (settings == null) settings = new PluginSettings();
             L.Ui = settings.UiLanguage;
             Build(settings, siteName, siteUrl, showApiToken);
         }
@@ -139,8 +206,7 @@ namespace GalgameMetadata.Playnite
             {
                 settings.UiLanguage = value;
                 L.Ui = value;
-                Save();
-                // Rebuild once the combo box finished raising its own event.
+                // Rebuild once the combo box finished raising its own event. Save happens in EndEdit().
                 Dispatcher.BeginInvoke((Action)Rebuild);
             }));
 
@@ -148,33 +214,33 @@ namespace GalgameMetadata.Playnite
             {
                 new KeyValuePair<string, string>("chinese", L.T("有中文时用中文", "Use Chinese when available")),
                 new KeyValuePair<string, string>("original", L.T("使用原标题", "Use original title"))
-            }, value => { settings.TitleLanguage = value; Save(); }));
+            }, value => { settings.TitleLanguage = value; }));
 
             panel.Children.Add(ComboRow(L.T("简介语言", "Description language"), settings.DescriptionLanguage, new[]
             {
                 new KeyValuePair<string, string>("chinese", L.T("有中文时用中文", "Use Chinese when available")),
                 new KeyValuePair<string, string>("original", L.T("使用原文", "Use original text"))
-            }, value => { settings.DescriptionLanguage = value; Save(); }));
+            }, value => { settings.DescriptionLanguage = value; }));
 
             panel.Children.Add(CheckRow(L.T("在搜索结果中包含成人（R18）作品", "Include adult (R18) works in search results"), settings.IncludeNsfwResults,
-                value => { settings.IncludeNsfwResults = value; Save(); }));
+                value => { settings.IncludeNsfwResults = value; }));
 
             panel.Children.Add(CheckRow(L.T("下载封面图片", "Download cover image"), settings.DownloadCover,
-                value => { settings.DownloadCover = value; Save(); }));
+                value => { settings.DownloadCover = value; }));
 
             panel.Children.Add(CheckRow(L.T("下载背景图片", "Download background image"), settings.DownloadScreenshots,
-                value => { settings.DownloadScreenshots = value; Save(); }));
+                value => { settings.DownloadScreenshots = value; }));
 
             panel.Children.Add(CheckRow(L.T("没有精确匹配时接受最相近的结果", "Accept the closest result when nothing matches exactly"), settings.AcceptBestGuess,
-                value => { settings.AcceptBestGuess = value; Save(); }));
+                value => { settings.AcceptBestGuess = value; }));
 
             panel.Children.Add(CheckRow(L.T("每次刮削时手动确认匹配结果并选择背景图", "Confirm the match and pick a background image on every download"), settings.AskManualSelection,
-                value => { settings.AskManualSelection = value; Save(); }));
+                value => { settings.AskManualSelection = value; }));
 
             panel.Children.Add(new TextBlock
             {
-                Text = L.T("开启后，每次下载元数据都会先弹出窗口：上方确认是哪一个条目，下方从该站点的全部背景图里点选一张。",
-                    "When enabled, every metadata download first opens a window: confirm the entry at the top and pick one of the site's background images below."),
+                Text = L.T("开启后，每次下载元数据都会先弹出窗口：左边确认是哪一个条目，右边从该站点的背景图里点选一张。",
+                    "When enabled, every metadata download first opens a window: confirm the entry on the left and pick a background image on the right."),
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.7,
                 Margin = new Thickness(0, 4, 0, 0)
@@ -182,7 +248,7 @@ namespace GalgameMetadata.Playnite
 
             panel.Children.Add(new TextBlock
             {
-                Text = L.T("最大标签数量（0 = 不限制）", "Maximum number of tags (0 = unlimited)"),
+                Text = L.T("最大标签数量（0 = 不限制，最大 100）", "Maximum number of tags (0 = unlimited, max 100)"),
                 Margin = new Thickness(0, 10, 0, 2)
             });
             var tags = new TextBox
@@ -194,7 +260,7 @@ namespace GalgameMetadata.Playnite
             tags.TextChanged += delegate
             {
                 int parsed;
-                if (int.TryParse(tags.Text, out parsed) && parsed >= 0 && parsed <= 100) { settings.MaxTags = parsed; Save(); }
+                if (int.TryParse(tags.Text, out parsed) && parsed >= 0 && parsed <= 100) settings.MaxTags = parsed;
             };
             panel.Children.Add(tags);
 
@@ -205,19 +271,19 @@ namespace GalgameMetadata.Playnite
                     Text = L.T("TouchGAL API 令牌", "TouchGAL API token"),
                     Margin = new Thickness(0, 14, 0, 2)
                 });
-                var token = new TextBox
+                var token = new PasswordBox
                 {
-                    Text = settings.TouchgalApiToken ?? string.Empty,
                     Width = 320,
-                    HorizontalAlignment = HorizontalAlignment.Left
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Password = settings.TouchgalApiToken ?? string.Empty
                 };
-                token.TextChanged += delegate { settings.TouchgalApiToken = token.Text; Save(); };
+                token.PasswordChanged += delegate { settings.TouchgalApiToken = token.Password; };
                 panel.Children.Add(token);
                 panel.Children.Add(new TextBlock
                 {
                     Text = L.T(
-                        "TouchGAL 的网页与网页 API 有 Cloudflare 挑战，普通请求会被 403 拦截，因此本插件改用官方开发者 API。请登录 https://developer.touchgal.com 创建 API 令牌并粘贴到这里。",
-                        "TouchGAL's website and web API are behind a Cloudflare challenge, so plain requests get 403. This plugin uses the official developer API instead: sign in at https://developer.touchgal.com, create a token and paste it here."),
+                        "令牌以掩码显示，仅在点击「确定/保存」后写入本地设置，点击「取消」不会修改已保存的令牌。请登录 https://developer.touchgal.com 创建 API 令牌并粘贴到这里。",
+                        "The token is masked and only written to local settings when you confirm/save; Cancel discards changes. Sign in at https://developer.touchgal.com to create a token."),
                     TextWrapping = TextWrapping.Wrap,
                     Opacity = 0.7,
                     Margin = new Thickness(0, 6, 0, 0)
@@ -246,19 +312,6 @@ namespace GalgameMetadata.Playnite
         {
             Content = null;
             Build(_settings, _siteName, _siteUrl, _showApiToken);
-        }
-
-        private void Save()
-        {
-            if (_save == null) return;
-            try
-            {
-                _save();
-            }
-            catch
-            {
-                // Saving settings is best effort; Playnite also persists them when the dialog closes.
-            }
         }
 
         private static FrameworkElement CheckRow(string text, bool value, Action<bool> setter)
@@ -332,6 +385,10 @@ namespace GalgameMetadata.Playnite
             Source = source;
             Log = LogManager.GetLogger("GalgameMetadata");
             Settings = LoadPluginSettings<PluginSettings>() ?? new PluginSettings();
+            Settings.SetSaveAction(delegate { SavePluginSettings(Settings); });
+            List<string> issues;
+            Settings.VerifySettings(out issues);
+            L.Ui = Settings.UiLanguage;
             Properties = new MetadataPluginProperties { HasSettings = true };
         }
 
@@ -355,7 +412,6 @@ namespace GalgameMetadata.Playnite
             return new SettingsView(Settings, Source.Name, Source.HomeUrl, ShowApiToken, delegate { SavePluginSettings(Settings); });
         }
 
-        /// <summary>Only the TouchGAL provider needs a user supplied API token.</summary>
         protected virtual bool ShowApiToken
         {
             get { return false; }
@@ -375,6 +431,7 @@ namespace GalgameMetadata.Playnite
         private readonly MetadataRequestOptions _options;
         private readonly IPlayniteAPI _api;
         private readonly ILogger _log;
+        private readonly object _loadSync = new object();
 
         private ScrapedGame _game;
         private Exception _error;
@@ -397,62 +454,88 @@ namespace GalgameMetadata.Playnite
 
         private ScrapedGame Load(CancellationToken cancel)
         {
-            if (_loaded) return _game;
-            _loaded = true;
-
-            var name = _options.GameData == null ? null : _options.GameData.Name;
-            var urls = _options.GameData == null || _options.GameData.Links == null
-                ? null
-                : _options.GameData.Links.Select(l => l.Url).ToList();
-
-            try
+            lock (_loadSync)
             {
-                // Apply the plugin's UI language before anything can show text to the user.
-                L.Ui = _settings.UiLanguage;
-                var options = _settings.ToFetchOptions();
-                var interactive = _settings.AskManualSelection && !_options.IsBackgroundDownload && _api != null;
-                if (interactive)
+                if (_loaded) return _game;
+                _loaded = true;
+
+                var name = _options.GameData == null ? null : _options.GameData.Name;
+                List<string> urls = null;
+                if (_options.GameData != null && _options.GameData.Links != null)
+                    urls = _options.GameData.Links.Where(l => l != null).Select(l => l.Url).ToList();
+
+                try
                 {
-                    // Let the user pick the right search result and the screenshot used as background.
-                    var api = _api;
-                    var source = _source;
-                    var log = _log;
-                    var dispatcher = api.MainView == null ? null : api.MainView.UIDispatcher;
-                    _log.Info(string.Format("{0}: asking the user to pick a result for \"{1}\" (onUiThread={2}).",
-                        _source.SiteKey, name, dispatcher != null && dispatcher.CheckAccess()));
-                    _game = PumpedRun.Run(dispatcher,
-                        () => InteractiveResolver.Resolve(api, source, name, urls, options, cancel, log));
+                    L.Ui = _settings.UiLanguage;
+                    var options = _settings.ToFetchOptions();
+                    var interactive = _settings.AskManualSelection && !_options.IsBackgroundDownload && _api != null;
+                    if (interactive)
+                    {
+                        var api = _api;
+                        var source = _source;
+                        var log = _log;
+                        var dispatcher = api.MainView == null ? null : api.MainView.UIDispatcher;
+                        _log.Info(string.Format("{0}: asking the user to pick a result for \"{1}\" (onUiThread={2}).",
+                            _source.SiteKey, name, dispatcher != null && dispatcher.CheckAccess()));
+                        _game = PumpedRun.Run(dispatcher,
+                            () => InteractiveResolver.Resolve(api, source, name, urls, options, cancel, log));
+                    }
+                    else
+                    {
+                        _game = Task.Run(() => SourceResolver.ResolveAsync(_source, name, urls, options, cancel), cancel)
+                            .GetAwaiter().GetResult();
+                    }
+
+                    if (_game != null)
+                    {
+                        _log.Info(string.Format("{0}: matched \"{1}\" to {2} ({3}).",
+                            _source.SiteKey, name, _game.Name, _game.SiteUrl));
+                    }
+                    else
+                    {
+                        _log.Info(string.Format("{0}: user skipped this source for \"{1}\".", _source.SiteKey, name));
+                    }
                 }
-                else
+                catch (OperationCanceledException ex)
                 {
-                    _game = Task.Run(() => SourceResolver.ResolveAsync(_source, name, urls, options, cancel))
-                        .GetAwaiter().GetResult();
+                    _error = ex;
+                    if (cancel.IsCancellationRequested)
+                    {
+                        // User explicitly cancelled: never show a scary error notification.
+                        _log.Info(string.Format("{0}: download cancelled by user for \"{1}\".", _source.SiteKey, name));
+                        return null;
+                    }
+                    // OperationCanceledException without caller cancellation = HTTP client timeout.
+                    var timeoutEx = new ScrapeException(L.T(
+                        _source.Name + " 请求超时，请检查网络连接后重试。",
+                        _source.Name + " request timed out. Please check your connection and try again."), ScrapeErrorKind.Timeout, null, ex);
+                    _error = timeoutEx;
+                    _log.Error(ex, string.Format("{0}: request timed out for \"{1}\".", _source.SiteKey, name));
+                    ReportError(timeoutEx.Message);
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    _error = ex;
+                    _log.Error(ex, string.Format("{0}: download failed for \"{1}\".", _source.SiteKey, name));
+                    ReportError(ex.Message);
+                    return null;
                 }
 
-                // null means the user skipped this source on purpose, which is not an error.
-                if (_game != null)
-                {
-                    _log.Info(string.Format("{0}: matched \"{1}\" to {2} ({3}).",
-                        _source.SiteKey, name, _game.Name, _game.SiteUrl));
-                }
+                return _game;
             }
-            catch (Exception ex)
-            {
-                _error = ex;
-                _log.Error(ex, string.Format("{0}: download failed for \"{1}\".", _source.SiteKey, name));
-                if (!(ex is OperationCanceledException)) ReportError(ex.Message);
-            }
-            return _game;
         }
 
         private void ReportError(string message)
         {
-            if (_options.IsBackgroundDownload || _api == null) return;
+            if (_options == null || _options.IsBackgroundDownload || _api == null) return;
             try
             {
+                var msg = string.IsNullOrWhiteSpace(message) ? L.T("下载元数据失败。", "Failed to download metadata.") : message.Trim();
+                if (msg.Length > 320) msg = msg.Substring(0, 320) + "...";
                 _api.Notifications.Add(new NotificationMessage(
                     _source.SiteKey + "-error",
-                    _source.Name + ": " + message,
+                    _source.Name + ": " + msg,
                     NotificationType.Error));
             }
             catch
@@ -463,15 +546,17 @@ namespace GalgameMetadata.Playnite
 
         private static IEnumerable<MetadataProperty> Names(IEnumerable<string> values)
         {
-            if (values == null) yield break;
+            if (values == null) return null;
+            var list = new List<MetadataProperty>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var raw in values)
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
                 var value = raw.Trim();
                 if (value.Length == 0 || !seen.Add(value)) continue;
-                yield return new MetadataNameProperty(value);
+                list.Add(new MetadataNameProperty(value));
             }
+            return list.Count == 0 ? null : list;
         }
 
         private IEnumerable<MetadataProperty> Limited(IEnumerable<string> values)
@@ -482,13 +567,19 @@ namespace GalgameMetadata.Playnite
             return Names(list);
         }
 
-        private MetadataFile Image(string url, bool enabled)
+        private MetadataFile Image(string url, bool enabled, CancellationToken cancel)
         {
             if (!enabled || string.IsNullOrWhiteSpace(url)) return null;
+            if (!UrlUtil.IsSafeLinkUrl(url)) return null;
+
             byte[] bytes = null;
             try
             {
-                bytes = Images.TryDownload(url, _source.HomeUrl, CancellationToken.None).GetAwaiter().GetResult();
+                bytes = Images.TryDownload(url, _source.HomeUrl, cancel).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
             }
             catch
             {
@@ -498,35 +589,55 @@ namespace GalgameMetadata.Playnite
             var fileName = UrlUtil.FileNameFromUrl(url);
             if (bytes != null && bytes.Length > 0)
             {
-                // Playnite cannot decode newer formats like AVIF (TouchGAL uses .avif banners),
-                // so normalise everything to PNG before handing it over.
+                // Classic formats supported natively by Playnite: pass bytes through without re-encoding
+                // (avoids turning a small JPEG into a multi-megabyte PNG and saves CPU/memory).
+                if (IsClassicImage(bytes))
+                {
+                    var normalizedName = EnsureImageExtension(fileName, bytes);
+                    return new MetadataFile(normalizedName, bytes, url);
+                }
+
+                // Formats Playnite cannot decode by itself (e.g. AVIF): convert via WIC if a codec is installed.
                 var png = ImageUtil.ToPng(bytes);
                 if (png != null && png.Length > 0)
                 {
-                    var pngName = string.IsNullOrEmpty(fileName) ? "image.png" : Path.ChangeExtension(fileName, ".png");
+                    var pngName = Path.ChangeExtension(string.IsNullOrEmpty(fileName) ? "image.png" : fileName, ".png");
                     return new MetadataFile(pngName, png, url);
                 }
 
-                if (IsKnownImage(bytes)) return new MetadataFile(fileName, bytes, url);
-
-                // Undecodable format (AVIF/WebP without the OS codec): handing the raw
-                // bytes to Playnite only produces an empty frame, so skip the image.
                 if (_log != null)
                 {
                     _log.Warn(string.Format("Skipping image in an unsupported format: {0}", url));
                 }
                 return null;
             }
+
+            // Download failed: do not hand an AVIF URL back to Playnite on systems that may lack the AV1 codec
+            // (would render as an empty frame). Other URLs get Playnite's own fetcher as a fallback.
+            if (fileName.EndsWith(".avif", StringComparison.OrdinalIgnoreCase))
+                return null;
+
             return new MetadataFile(url);
         }
 
-        private static bool IsKnownImage(byte[] data)
+        private static string EnsureImageExtension(string fileName, byte[] data)
+        {
+            string ext = null;
+            if (data.Length >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) ext = ".png";
+            else if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xD8) ext = ".jpg";
+            else if (data.Length >= 3 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46) ext = ".gif";
+            else if (data.Length >= 2 && data[0] == 0x42 && data[1] == 0x4D) ext = ".bmp";
+            if (ext == null) return fileName;
+            return Path.ChangeExtension(string.IsNullOrEmpty(fileName) ? ("image" + ext) : fileName, ext);
+        }
+
+        private static bool IsClassicImage(byte[] data)
         {
             if (data == null || data.Length < 4) return false;
-            if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) return true; // PNG
-            if (data[0] == 0xFF && data[1] == 0xD8) return true; // JPEG
-            if (data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46) return true; // GIF
-            if (data[0] == 0x42 && data[1] == 0x4D) return true; // BMP
+            if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) return true;
+            if (data[0] == 0xFF && data[1] == 0xD8) return true;
+            if (data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46) return true;
+            if (data[0] == 0x42 && data[1] == 0x4D) return true;
             return false;
         }
 
@@ -546,10 +657,16 @@ namespace GalgameMetadata.Playnite
         {
             var game = Load(args.CancelToken);
             if (game == null || !game.Year.HasValue) return null;
-            if (game.Month.HasValue && game.Day.HasValue)
-                return new ReleaseDate(game.Year.Value, game.Month.Value, game.Day.Value);
-            if (game.Month.HasValue) return new ReleaseDate(game.Year.Value, game.Month.Value);
-            return new ReleaseDate(game.Year.Value);
+            int y = game.Year.Value;
+            if (y <= 1900 || y >= 2200) return null;
+            if (game.Month.HasValue && game.Month.Value >= 1 && game.Month.Value <= 12)
+            {
+                int m = game.Month.Value;
+                if (game.Day.HasValue && game.Day.Value >= 1 && game.Day.Value <= DateTime.DaysInMonth(y, m))
+                    return new ReleaseDate(y, m, game.Day.Value);
+                return new ReleaseDate(y, m);
+            }
+            return new ReleaseDate(y);
         }
 
         public override IEnumerable<MetadataProperty> GetDevelopers(GetMetadataFieldArgs args)
@@ -573,7 +690,6 @@ namespace GalgameMetadata.Playnite
         public override string GetDescription(GetMetadataFieldArgs args)
         {
             var game = Load(args.CancelToken);
-            // Playnite shows the description as HTML and ignores raw newlines, so emit <br> instead of "\n".
             return game == null ? null : Text.ToHtml(game.Description);
         }
 
@@ -587,7 +703,7 @@ namespace GalgameMetadata.Playnite
         {
             var game = Load(args.CancelToken);
             if (game == null) return null;
-            return Image(game.CoverUrl, _settings.DownloadCover);
+            return Image(game.CoverUrl, _settings.DownloadCover, args.CancelToken);
         }
 
         public override MetadataFile GetBackgroundImage(GetMetadataFieldArgs args)
@@ -597,20 +713,23 @@ namespace GalgameMetadata.Playnite
             var url = !string.IsNullOrWhiteSpace(game.BannerUrl)
                 ? game.BannerUrl
                 : (game.Screenshots != null && game.Screenshots.Count > 0 ? game.Screenshots[0] : null);
-            return Image(url, _settings.DownloadScreenshots);
+            return Image(url, _settings.DownloadScreenshots, args.CancelToken);
         }
 
         public override IEnumerable<Link> GetLinks(GetMetadataFieldArgs args)
         {
             var game = Load(args.CancelToken);
-            if (game == null) yield break;
+            if (game == null || game.Links == null) return null;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<Link>();
             foreach (var link in game.Links)
             {
                 if (link == null || string.IsNullOrWhiteSpace(link.Url)) continue;
+                if (!UrlUtil.IsSafeLinkUrl(link.Url)) continue;
                 if (!seen.Add(link.Url)) continue;
-                yield return new Link(string.IsNullOrWhiteSpace(link.Name) ? _source.Name : link.Name, link.Url);
+                list.Add(new Link(string.IsNullOrWhiteSpace(link.Name) ? _source.Name : link.Name, link.Url));
             }
+            return list.Count == 0 ? null : list;
         }
 
         public override IEnumerable<MetadataProperty> GetAgeRatings(GetMetadataFieldArgs args)
@@ -623,12 +742,24 @@ namespace GalgameMetadata.Playnite
         public override IEnumerable<MetadataProperty> GetPlatforms(GetMetadataFieldArgs args)
         {
             var game = Load(args.CancelToken);
-            if (game == null) yield break;
-            foreach (var platform in game.Platforms)
+            if (game == null || game.Platforms == null) return null;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<MetadataProperty>();
+            foreach (var raw in game.Platforms)
             {
-                if (string.IsNullOrWhiteSpace(platform)) continue;
-                yield return new MetadataSpecProperty(platform);
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string name = raw.Trim();
+                string specId = PlatformMap.SpecIdFor(name);
+                if (specId != null)
+                {
+                    if (seen.Add("id:" + specId)) list.Add(new MetadataSpecProperty(specId));
+                }
+                else
+                {
+                    if (seen.Add("name:" + name)) list.Add(new MetadataNameProperty(name));
+                }
             }
+            return list.Count == 0 ? null : list;
         }
 
         public override IEnumerable<MetadataProperty> GetFeatures(GetMetadataFieldArgs args)
@@ -652,19 +783,9 @@ namespace GalgameMetadata.Playnite
         }
     }
 
-    /// <summary>
-    /// Image helpers shared by the picker window and the metadata provider.
-    /// Uses WIC so that formats like AVIF (TouchGAL banners) can be decoded on
-    /// machines that have the HEIF/AVIF codec installed, and re-encodes them to
-    /// PNG because Playnite itself only understands the classic formats.
-    /// </summary>
     internal static class ImageUtil
     {
-        /// <summary>
-        /// Converts arbitrary image bytes (including AVIF) to PNG bytes, or returns
-        /// null when the data cannot be decoded. Everything happens while the source
-        /// stream is open because the WIC AVIF decoder does not support cached decoding.
-        /// </summary>
+        /// <summary>Converts arbitrary image bytes (including AVIF via WIC) to PNG bytes, or null if undecodable.</summary>
         public static byte[] ToPng(byte[] data)
         {
             if (data == null || data.Length == 0) return null;
@@ -672,7 +793,10 @@ namespace GalgameMetadata.Playnite
             {
                 using (var stream = new MemoryStream(data))
                 {
-                    var frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.Default);
+                    // OnLoad decodes fully while the stream is open (required by WIC AVIF decoders).
+                    var frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    if (frame == null || frame.Width <= 0 || frame.Height <= 0) return null;
+                    if ((double)frame.Width * frame.Height > 50000000.0) return null; // guard against image bombs
                     BitmapSource converted = frame;
                     if (frame.Format != PixelFormats.Bgra32 && frame.Format != PixelFormats.Pbgra32)
                     {

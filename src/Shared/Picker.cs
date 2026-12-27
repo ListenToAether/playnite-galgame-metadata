@@ -53,7 +53,14 @@ namespace GalgameMetadata.Playnite
                 }
                 finally
                 {
-                    dispatcher.BeginInvoke(new Action(() => { frame.Continue = false; }));
+                    try
+                    {
+                        dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() => { frame.Continue = false; }));
+                    }
+                    catch
+                    {
+                        // Dispatcher is shutting down; PushFrame will unwind on its own or has already exited.
+                    }
                 }
             });
 
@@ -64,7 +71,7 @@ namespace GalgameMetadata.Playnite
         }
     }
 
-    /// <summary>Search plus manual confirmation, modelled after the VNDB Nexus provider.</summary>
+    /// <summary>Search plus manual confirmation.</summary>
     public static class InteractiveResolver
     {
         public static ScrapedGame Resolve(IPlayniteAPI api, ISiteSource source, string gameName,
@@ -77,10 +84,10 @@ namespace GalgameMetadata.Playnite
         internal static ScrapedGame ResolveCore(Dispatcher dispatcher, ISiteSource source, string gameName,
             IEnumerable<string> existingUrls, FetchOptions options, CancellationToken cancel, ILogger log)
         {
+            if (options == null) options = new FetchOptions();
             var query = gameName == null ? string.Empty : gameName.Trim();
 
-            // An existing link to the site is authoritative, but it only preselects the candidate:
-            // the user confirms on every scrape so a wrong match can be corrected next time.
+            // An existing link to the site preselects a candidate, but the user confirms in the picker.
             var hits = new List<SearchHit>();
             string linkId = null;
             if (existingUrls != null)
@@ -89,7 +96,7 @@ namespace GalgameMetadata.Playnite
                 {
                     if (string.IsNullOrWhiteSpace(url)) continue;
                     string id;
-                    if (source.TryParseId(url, out id))
+                    if (source.TryParseId(url, out id) && !string.IsNullOrEmpty(id))
                     {
                         linkId = id;
                         break;
@@ -107,6 +114,7 @@ namespace GalgameMetadata.Playnite
                 });
             }
 
+            Exception searchError = null;
             if (query.Length > 0)
             {
                 try
@@ -116,30 +124,40 @@ namespace GalgameMetadata.Playnite
                     {
                         foreach (var hit in found)
                         {
-                            if (string.IsNullOrWhiteSpace(hit.Id)) continue;
+                            if (hit == null || string.IsNullOrWhiteSpace(hit.Id)) continue;
                             if (hits.Exists(h => string.Equals(h.Id, hit.Id, StringComparison.Ordinal))) continue;
                             hits.Add(hit);
                         }
                     }
                 }
-                catch (ScrapeException)
+                catch (OperationCanceledException)
                 {
-                    // A failed search is only fatal when there is no existing link to fall back on.
-                    if (hits.Count == 0) throw;
+                    // True cancellation must close/abort cleanly rather than show a stale picker.
+                    if (cancel.IsCancellationRequested) throw;
+                    searchError = new ScrapeException(L.T("搜索请求超时。", "Search request timed out."), ScrapeErrorKind.Timeout);
+                }
+                catch (Exception ex)
+                {
+                    searchError = ex;
                 }
             }
 
             if (hits.Count == 0)
+            {
+                if (searchError != null)
+                    throw new ScrapeException(string.Format(L.T("{0} 搜索失败：{1}", "{0} search failed: {1}"), source.Name, searchError.Message), searchError);
                 throw new ScrapeException(string.Format(L.T("{0} 没有搜索到“{1}”的结果。", "{0} found no results for \"{1}\"."), source.Name, query));
+            }
 
             var preselectId = linkId;
             if (string.IsNullOrWhiteSpace(preselectId))
             {
-                var best = Text.BestIndex(hits, h => new[] { h.Title, h.AltTitle }, query, 0.45);
-                preselectId = best >= 0 ? hits[best].Id : (hits.Count == 1 ? hits[0].Id : null);
+                double bestScore;
+                var best = Text.BestIndex(hits, h => new[] { h.Title, h.AltTitle }, query, 0.45, out bestScore);
+                preselectId = best >= 0 ? hits[best].Id : hits[0].Id;
             }
 
-            var selection = (ManualSelection)null;
+            ManualSelection selection = null;
             var pickerFailed = false;
             try
             {
@@ -147,8 +165,8 @@ namespace GalgameMetadata.Playnite
             }
             catch (Exception ex)
             {
-                // If the window cannot be shown (no UI thread, closing Playnite, ...) fall back to automatic matching
-                // instead of failing the whole download.
+                // If the window cannot be shown (no UI thread, closing Playnite, ...) fall back to automatic matching.
+                if (cancel.IsCancellationRequested || ex is OperationCanceledException) throw;
                 pickerFailed = true;
                 if (log != null) log.Error(ex, string.Format("{0}: manual selection window failed, using automatic matching.", source.SiteKey));
             }
@@ -183,10 +201,8 @@ namespace GalgameMetadata.Playnite
         }
     }
 
-    /// <summary>Modal window: pick the right search result on the left, pick a background on the right.</summary>
     internal static class ManualPicker
     {
-        /// <summary>Test hook: invoked on the UI thread right after the window was created.</summary>
         internal static Action<SelectionWindow> OnWindowCreated { get; set; }
 
         public static ManualSelection Pick(Dispatcher dispatcher, ISiteSource source, string gameName,
@@ -198,6 +214,16 @@ namespace GalgameMetadata.Playnite
             Action show = delegate
             {
                 var window = new SelectionWindow(source, gameName, hits, options, cancel, preselectId, log);
+                try
+                {
+                    if (Application.Current != null && Application.Current.MainWindow != null &&
+                        !ReferenceEquals(Application.Current.MainWindow, window))
+                    {
+                        window.Owner = Application.Current.MainWindow;
+                    }
+                }
+                catch { }
+
                 var created = OnWindowCreated;
                 if (created != null) created(window);
                 var ok = window.ShowDialog();
@@ -218,6 +244,9 @@ namespace GalgameMetadata.Playnite
             public ScrapedGame Game;
             public bool Loading;
             public bool Loaded;
+            public string SelectedBackground;
+            public Image RowImage;
+            public TextBlock RowMeta;
         }
 
         private readonly ISiteSource _source;
@@ -239,7 +268,7 @@ namespace GalgameMetadata.Playnite
         private readonly TextBlock _status = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.8,
+            Opacity = 0.85,
             Foreground = Theme.TextDim,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -252,6 +281,15 @@ namespace GalgameMetadata.Playnite
             Margin = new Thickness(8, 0, 0, 0),
             Style = Theme.PrimaryButton
         };
+        private readonly Button _retry = new Button
+        {
+            Content = L.T("重试", "Retry"),
+            Width = 70,
+            Height = 30,
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = L.T("重新加载当前选中条目的资料与背景图", "Reload details and backgrounds for the selected entry"),
+            Style = Theme.Button
+        };
         private readonly CheckBox _useBackground = new CheckBox
         {
             Content = L.T("下载背景图（可在右侧点选）", "Download background image (pick one on the right)"),
@@ -260,8 +298,17 @@ namespace GalgameMetadata.Playnite
             VerticalAlignment = VerticalAlignment.Center,
             Style = Theme.DarkCheckBox
         };
+
+        // Cache only downscaled thumbnails (bounded count and decoded pixel width), never full-res bitmaps.
         private readonly Dictionary<string, BitmapSource> _imageCache = new Dictionary<string, BitmapSource>();
+        private static readonly SemaphoreSlim ImageGate = new SemaphoreSlim(3, 3);
+
+        private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
+        private readonly CancellationTokenSource _linkedCts;
+        private readonly CancellationTokenRegistration _externalCancelReg;
+        private bool _closed;
         private bool _formatWarningShown;
+        private bool _useBackgroundUserTouched;
 
         private string _selectedBackground;
         private Border _selectedBorder;
@@ -274,10 +321,11 @@ namespace GalgameMetadata.Playnite
         {
             _source = source;
             _gameName = gameName;
-            _hits = hits;
-            _options = options;
+            _hits = hits ?? new List<SearchHit>();
+            _options = options ?? new FetchOptions();
             _cancel = cancel;
             _log = log;
+            _linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancel, _windowCts.Token);
 
             Title = source.Name + L.T(" - 选择匹配的条目", " - choose the matching entry");
             Width = 1000;
@@ -291,8 +339,6 @@ namespace GalgameMetadata.Playnite
             ShowInTaskbar = false;
             UseLayoutRounding = true;
 
-            // Without WindowChrome Windows paints its own light DWM frame on the top edge of a borderless
-            // resizable window, which is the white strip above the title bar.
             var chrome = new WindowChrome
             {
                 CaptionHeight = 0,
@@ -302,6 +348,8 @@ namespace GalgameMetadata.Playnite
                 UseAeroCaptionButtons = false
             };
             WindowChrome.SetWindowChrome(this, chrome);
+
+            _useBackground.IsChecked = _options.DownloadScreenshots;
 
             Content = new Border
             {
@@ -313,24 +361,65 @@ namespace GalgameMetadata.Playnite
 
             Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), Theme.ScrollBar);
 
-            foreach (var hit in hits)
+            foreach (var hit in _hits)
             {
-                _candidates.Add(new Candidate { Hit = hit });
+                var candidate = new Candidate { Hit = hit };
+                _candidates.Add(candidate);
+                var item = BuildCandidateItem(candidate);
+                candidate.RowMeta = FindRowMeta(item);
+                _list.Items.Add(item);
             }
 
             var preselect = 0;
             if (!string.IsNullOrEmpty(preselectId))
             {
-                var index = hits.FindIndex(h => string.Equals(h.Id, preselectId, StringComparison.Ordinal));
+                var index = _hits.FindIndex(h => h != null && string.Equals(h.Id, preselectId, StringComparison.Ordinal));
                 if (index >= 0) preselect = index;
             }
             _list.SelectedIndex = preselect;
 
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape)
+                {
+                    e.Handled = true;
+                    DialogResult = false;
+                }
+            };
+
+            Closed += delegate
+            {
+                _closed = true;
+                try { _windowCts.Cancel(); } catch { }
+                _imageCache.Clear();
+                try { _windowCts.Dispose(); } catch { }
+                try { _linkedCts.Dispose(); } catch { }
+            };
+
+            _externalCancelReg = _cancel.Register(delegate
+            {
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (!_closed) DialogResult = false;
+                    }));
+                }
+                catch { }
+            });
+
+            // Initial selection change fires before Loaded; LoadCandidate handles in-flight requests safely.
             Loaded += delegate
             {
                 if (_list.SelectedIndex < 0) _list.SelectedIndex = 0;
                 LoadCandidate(_list.SelectedIndex);
             };
+        }
+
+        private TextBlock FindRowMeta(ListBoxItem item)
+        {
+            // Located via Tag for a direct reference without fragile visual tree walking.
+            return item.Tag as TextBlock;
         }
 
         private FrameworkElement BuildContent(string gameName)
@@ -365,14 +454,14 @@ namespace GalgameMetadata.Playnite
             var headerPanel = new StackPanel();
             headerPanel.Children.Add(new TextBlock
             {
-                Text = L.T("从 " + _source.Name + " 选择要使用的条目", "Choose the entry to use from " + _source.Name + ""),
+                Text = L.T("从 " + _source.Name + " 选择要使用的条目", "Choose the entry to use from " + _source.Name),
                 FontSize = 17,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.Text
             });
             headerPanel.Children.Add(new TextBlock
             {
-                Text = L.T("Playnite 里的游戏名：", "Game name in Playnite: ") + gameName + L.T("    数据源：", "    Data source: ") + _source.HomeUrl,
+                Text = L.T("Playnite 里的游戏名：", "Game name in Playnite: ") + (gameName ?? "") + L.T("    数据源：", "    Data source: ") + _source.HomeUrl,
                 Opacity = 0.7,
                 Foreground = Theme.TextDim,
                 Margin = new Thickness(0, 3, 0, 0)
@@ -394,7 +483,10 @@ namespace GalgameMetadata.Playnite
             var cancelButton = new Button { Content = L.T("跳过这个来源", "Skip this source"), Width = 120, Height = 30, Style = Theme.Button };
             cancelButton.Click += delegate { DialogResult = false; };
             _ok.Click += delegate { Confirm(); };
+            _retry.Click += delegate { RetryCurrent(); };
+            _useBackground.Click += delegate { _useBackgroundUserTouched = true; };
             buttons.Children.Add(_useBackground);
+            buttons.Children.Add(_retry);
             buttons.Children.Add(cancelButton);
             buttons.Children.Add(_ok);
             buttons.Margin = new Thickness(12, 0, 0, 0);
@@ -415,10 +507,6 @@ namespace GalgameMetadata.Playnite
             _list.BorderBrush = Theme.Border;
             _list.ItemContainerStyle = Theme.ListItem;
             _list.SelectionChanged += delegate { LoadCandidate(_list.SelectedIndex); };
-            foreach (var hit in _hits)
-            {
-                _list.Items.Add(BuildCandidateItem(hit));
-            }
             Grid.SetColumn(_list, 0);
             split.Children.Add(_list);
 
@@ -440,11 +528,13 @@ namespace GalgameMetadata.Playnite
             return root;
         }
 
-        private ListBoxItem BuildCandidateItem(SearchHit hit)
+        private ListBoxItem BuildCandidateItem(Candidate candidate)
         {
+            var hit = candidate.Hit;
             var panel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 6, 4, 6) };
 
             var image = new Image { Width = 62, Height = 88, Stretch = Stretch.UniformToFill };
+            candidate.RowImage = image;
             var frame = new Border
             {
                 Width = 62,
@@ -454,7 +544,7 @@ namespace GalgameMetadata.Playnite
                 Background = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22))
             };
             panel.Children.Add(frame);
-            if (!string.IsNullOrWhiteSpace(hit.CoverUrl)) LoadImage(image, hit.CoverUrl);
+            if (!string.IsNullOrWhiteSpace(hit.CoverUrl)) LoadImage(image, hit.CoverUrl, 124);
 
             var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Width = 272 };
             texts.Children.Add(new TextBlock
@@ -465,7 +555,7 @@ namespace GalgameMetadata.Playnite
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 MaxWidth = 272
             });
-            if (!string.IsNullOrWhiteSpace(hit.AltTitle))
+            if (!string.IsNullOrWhiteSpace(hit.AltTitle) && !string.Equals(hit.AltTitle, hit.Title, StringComparison.Ordinal))
             {
                 texts.Children.Add(new TextBlock
                 {
@@ -476,66 +566,135 @@ namespace GalgameMetadata.Playnite
                     MaxWidth = 272
                 });
             }
+            var metaText = new TextBlock
+            {
+                Opacity = 0.65,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 272,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            metaText.Text = BuildCandidateMeta(candidate);
+            candidate.RowMeta = metaText;
+            texts.Children.Add(metaText);
+            panel.Children.Add(texts);
+
+            return new ListBoxItem
+            {
+                Content = panel,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Tag = metaText
+            };
+        }
+
+        private string BuildCandidateMeta(Candidate candidate)
+        {
+            var hit = candidate.Hit;
             var meta = new List<string>();
-            if (!string.IsNullOrWhiteSpace(hit.Developer)) meta.Add(hit.Developer);
-            if (hit.Year.HasValue) meta.Add(hit.Year.Value.ToString());
+            string developer = candidate.Game != null && candidate.Game.Developers.Count > 0
+                ? candidate.Game.Developers[0]
+                : hit.Developer;
+            int? year = candidate.Game != null && candidate.Game.Year.HasValue ? candidate.Game.Year : hit.Year;
+
+            if (!string.IsNullOrWhiteSpace(developer)) meta.Add(developer);
+            if (year.HasValue) meta.Add(year.Value.ToString());
             var titleScore = Math.Max(Text.Similarity(_gameName, hit.Title),
                 Text.Similarity(_gameName, Text.FirstNonEmpty(hit.AltTitle, hit.Title)));
             meta.Add(string.Format(L.T("匹配度 {0:0}%", "match {0:0}%"), titleScore * 100));
-            texts.Children.Add(new TextBlock
-            {
-                Text = string.Join(" · ", meta.Where(m => !string.IsNullOrEmpty(m)).ToArray()),
-                Opacity = 0.6,
-                Margin = new Thickness(0, 2, 0, 0),
-                TextWrapping = TextWrapping.NoWrap,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 272
-            });
-            panel.Children.Add(texts);
+            return string.Join(" · ", meta.Where(m => !string.IsNullOrEmpty(m)).ToArray());
+        }
 
-            return new ListBoxItem { Content = panel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        private void UpdateCandidateRow(Candidate candidate)
+        {
+            if (candidate == null || _closed) return;
+            if (candidate.RowMeta != null) candidate.RowMeta.Text = BuildCandidateMeta(candidate);
+            // Backfill cover thumbnail when search results did not include one (e.g. TouchGAL).
+            if (candidate.RowImage != null && candidate.RowImage.Source == null &&
+                candidate.Game != null && !string.IsNullOrWhiteSpace(candidate.Game.CoverUrl) &&
+                string.IsNullOrWhiteSpace(candidate.Hit.CoverUrl))
+            {
+                LoadImage(candidate.RowImage, candidate.Game.CoverUrl, 124);
+            }
+        }
+
+        private void RetryCurrent()
+        {
+            if (_closed || _current < 0 || _current >= _candidates.Count) return;
+            var c = _candidates[_current];
+            if (c.Loading) return;
+            c.Loaded = false;
+            LoadCandidate(_current);
         }
 
         private void LoadCandidate(int index)
         {
-            if (index < 0 || index >= _candidates.Count) return;
+            if (_closed || index < 0 || index >= _candidates.Count) return;
             _current = index;
+            _ok.IsEnabled = false; // Always disable until this specific candidate is fully loaded.
+
             var candidate = _candidates[index];
             if (candidate.Loaded)
             {
                 FillBackgrounds(candidate);
                 return;
             }
-            if (candidate.Loading) return;
+            if (candidate.Loading)
+            {
+                _status.Text = L.T("正在获取该条目的资料和背景图…", "Loading details and background images…");
+                return;
+            }
 
             candidate.Loading = true;
-            _ok.IsEnabled = false;
             _status.Text = L.T("正在获取该条目的资料和背景图…", "Loading details and background images…");
+            var token = _linkedCts.Token;
 
             Task.Run(delegate
             {
                 try
                 {
-                    var game = _source.GetAsync(candidate.Hit, _options, _cancel).GetAwaiter().GetResult();
+                    var game = _source.GetAsync(candidate.Hit, _options, token).GetAwaiter().GetResult();
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         candidate.Loading = false;
+                        if (_closed) return;
+                        if (game == null)
+                        {
+                            if (_current == index)
+                            {
+                                _status.Text = L.T("没有取到资料，可点击「重试」。", "No data was returned. Click Retry to try again.");
+                                _ok.IsEnabled = false;
+                            }
+                            return;
+                        }
                         candidate.Loaded = true;
                         candidate.Game = game;
+                        UpdateCandidateRow(candidate);
                         if (_current == index) FillBackgrounds(candidate);
                     }));
                 }
                 catch (Exception ex)
                 {
-                    Dispatcher.BeginInvoke(new Action(delegate
+                    try
                     {
-                        candidate.Loading = false;
-                        if (_current == index)
+                        Dispatcher.BeginInvoke(new Action(delegate
                         {
-                            _status.Text = L.T("获取失败：", "Download failed: ") + ex.Message;
-                            _ok.IsEnabled = false;
-                        }
-                    }));
+                            candidate.Loading = false;
+                            if (_closed) return;
+                            if (_current == index)
+                            {
+                                if (token.IsCancellationRequested || ex is OperationCanceledException)
+                                {
+                                    _status.Text = L.T("请求已取消或超时，可点击「重试」重新加载。", "Request cancelled or timed out. Click Retry to reload.");
+                                }
+                                else
+                                {
+                                    _status.Text = L.T("获取失败：", "Download failed: ") + ex.Message + L.T("（可点击「重试」）", " (click Retry to try again)");
+                                }
+                                _ok.IsEnabled = false;
+                            }
+                        }));
+                    }
+                    catch { }
                 }
             });
         }
@@ -550,7 +709,7 @@ namespace GalgameMetadata.Playnite
 
             if (game == null)
             {
-                _status.Text = L.T("没有取到资料。", "No data was returned.");
+                _status.Text = L.T("没有取到资料，可点击「重试」。", "No data was returned. Click Retry.");
                 return;
             }
 
@@ -569,33 +728,58 @@ namespace GalgameMetadata.Playnite
             _info.Text = string.Join("\n", details.ToArray());
 
             var urls = new List<string>();
-            if (!string.IsNullOrWhiteSpace(game.BannerUrl)) urls.Add(game.BannerUrl);
+            if (UrlUtil.IsSafeLinkUrl(game.BannerUrl)) urls.Add(game.BannerUrl);
             if (game.Screenshots != null)
             {
                 foreach (var shot in game.Screenshots)
                 {
-                    if (!string.IsNullOrWhiteSpace(shot) && !urls.Contains(shot)) urls.Add(shot);
+                    if (UrlUtil.IsSafeLinkUrl(shot) && !urls.Contains(shot)) urls.Add(shot);
                 }
             }
 
             if (urls.Count == 0)
             {
-                _status.Text = L.T("该站点没有提供背景图片，将只下载文字资料和封面。",
-                    "This site provides no background images; only text data and the cover will be downloaded.");
+                _status.Text = L.T("该条目没有提供背景图片，将只下载文字资料和封面。",
+                    "This entry provides no background images; only text data and the cover will be downloaded.");
+                if (!_useBackgroundUserTouched) _useBackground.IsChecked = false;
+                candidate.SelectedBackground = null;
                 _ok.IsEnabled = true;
-                _selectedBackground = null;
-                _useBackground.IsChecked = false;
                 return;
             }
 
-            _useBackground.IsChecked = true;
+            if (!_useBackgroundUserTouched) _useBackground.IsChecked = _options.DownloadScreenshots;
+
             foreach (var url in urls)
             {
                 _backgrounds.Children.Add(BuildThumbnail(url));
             }
+
+            // Restore this candidate's previously chosen background if still available; else first image.
+            string preferred = candidate.SelectedBackground;
+            if (string.IsNullOrEmpty(preferred) || !urls.Contains(preferred)) preferred = urls[0];
+            SelectBackgroundForUrl(preferred);
+
             _status.Text = string.Format(L.T("共 {0} 张背景图，点选一张后按“使用这个条目”。",
                 "{0} background image(s) available - pick one, then press \"Use this entry\"."), urls.Count);
             _ok.IsEnabled = true;
+        }
+
+        private void SelectBackgroundForUrl(string url)
+        {
+            foreach (var child in _backgrounds.Children)
+            {
+                var border = child as Border;
+                if (border != null && string.Equals(border.Tag as string, url, StringComparison.Ordinal))
+                {
+                    if (_selectedBorder != null) Highlight(_selectedBorder, false);
+                    _selectedBorder = border;
+                    _selectedBackground = url;
+                    Highlight(border, true);
+                    if (_current >= 0 && _current < _candidates.Count)
+                        _candidates[_current].SelectedBackground = url;
+                    return;
+                }
+            }
         }
 
         private FrameworkElement BuildThumbnail(string url)
@@ -616,19 +800,9 @@ namespace GalgameMetadata.Playnite
             };
             border.MouseLeftButtonUp += delegate
             {
-                if (_selectedBorder != null) Highlight(_selectedBorder, false);
-                _selectedBorder = border;
-                _selectedBackground = url;
-                Highlight(border, true);
+                SelectBackgroundForUrl(url);
             };
-            LoadImage(image, url);
-            if (_selectedBorder == null)
-            {
-                // First image is the default choice.
-                _selectedBorder = border;
-                _selectedBackground = url;
-                Highlight(border, true);
-            }
+            LoadImage(image, url, 480);
             return border;
         }
 
@@ -638,65 +812,148 @@ namespace GalgameMetadata.Playnite
             border.BorderThickness = new Thickness(selected ? 3 : 2);
         }
 
-        private void LoadImage(Image target, string url)
+        private void LoadImage(Image target, string url, int decodePixelWidth)
         {
+            if (_closed || target == null || string.IsNullOrEmpty(url)) return;
+            var key = decodePixelWidth.ToString() + "|" + url;
             BitmapSource cached;
-            if (_imageCache.TryGetValue(url, out cached))
+            lock (_imageCache)
             {
-                target.Source = cached;
-                return;
+                if (_imageCache.TryGetValue(key, out cached))
+                {
+                    target.Source = cached;
+                    return;
+                }
             }
 
+            var token = _linkedCts.Token;
             Task.Run(delegate
             {
+                bool entered = false;
                 try
                 {
-                    var bytes = Images.TryDownload(url, _source.HomeUrl, _cancel).GetAwaiter().GetResult();
-                    if (bytes == null || bytes.Length == 0) return;
-                    // Normalise to PNG first: WIC's AVIF decoder cannot cache, and
-                    // Playnite/other controls only render the classic formats.
-                    var png = ImageUtil.ToPng(bytes);
-                    if (png == null)
+                    ImageGate.Wait(token);
+                    entered = true;
+                    if (token.IsCancellationRequested) return;
+
+                    var bytes = Images.TryDownload(url, _source.HomeUrl, token, 150).GetAwaiter().GetResult();
+                    if (bytes == null || bytes.Length == 0 || token.IsCancellationRequested) return;
+
+                    var bitmap = DecodeThumbnail(bytes, decodePixelWidth);
+                    if (bitmap == null)
                     {
                         Dispatcher.BeginInvoke(new Action(ShowImageFormatWarning));
                         return;
                     }
-                    var bitmap = new BitmapImage();
-                    using (var stream = new MemoryStream(png))
-                    {
-                        bitmap.BeginInit();
-                        bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                        bitmap.StreamSource = stream;
-                        bitmap.EndInit();
-                        bitmap.Freeze();
-                    }
+
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        _imageCache[url] = bitmap;
+                        if (_closed) return;
+                        lock (_imageCache)
+                        {
+                            if (_imageCache.Count > 120) _imageCache.Clear();
+                            _imageCache[key] = bitmap;
+                        }
                         target.Source = bitmap;
                     }));
                 }
-                catch
+                catch (OperationCanceledException)
+                {
+                    // Window closed or cancelled: ignore silently.
+                }
+                catch (Exception)
                 {
                     // A missing thumbnail is not worth interrupting the user.
+                }
+                finally
+                {
+                    if (entered) ImageGate.Release();
                 }
             });
         }
 
+        /// <summary>
+        /// Decodes to a small thumbnail so cached bitmaps stay under a few hundred KB instead of ~8MB each
+        /// (critical on 32-bit Playnite). Falls back to full decode + downscale for codecs needing it (AVIF).
+        /// </summary>
+        private static BitmapSource DecodeThumbnail(byte[] bytes, int targetWidth)
+        {
+            try
+            {
+                var bmp = new BitmapImage();
+                using (var stream = new MemoryStream(bytes))
+                {
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+                    bmp.DecodePixelWidth = targetWidth;
+                    bmp.StreamSource = stream;
+                    bmp.EndInit();
+                }
+                bmp.Freeze();
+                return bmp;
+            }
+            catch
+            {
+                // Fallback for WIC decoders that do not handle BitmapImage DecodePixelWidth.
+            }
+
+            try
+            {
+                byte[] pngBytes;
+                using (var stream = new MemoryStream(bytes))
+                {
+                    var frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    if (frame == null || frame.Width <= 0 || frame.Height <= 0) return null;
+                    if ((double)frame.Width * frame.Height > 50000000.0) return null;
+                    BitmapSource scaled = frame;
+                    if (frame.Width > targetWidth)
+                    {
+                        double ratio = (double)targetWidth / frame.Width;
+                        scaled = new TransformedBitmap(frame, new ScaleTransform(ratio, ratio));
+                    }
+                    var encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(scaled));
+                    using (var ms = new MemoryStream())
+                    {
+                        encoder.Save(ms);
+                        pngBytes = ms.ToArray();
+                    }
+                }
+                var small = new BitmapImage();
+                using (var ms2 = new MemoryStream(pngBytes))
+                {
+                    small.BeginInit();
+                    small.CacheOption = BitmapCacheOption.OnLoad;
+                    small.StreamSource = ms2;
+                    small.EndInit();
+                }
+                small.Freeze();
+                return small;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private void ShowImageFormatWarning()
         {
-            if (_formatWarningShown) return;
+            if (_closed || _formatWarningShown) return;
             _formatWarningShown = true;
+            if (!string.IsNullOrEmpty(_status.Text) && _status.Text.StartsWith("获取失败")) return;
             _status.Text = L.T(
-                "该站点的图片是 AVIF 格式，当前 Windows 缺少 AV1 解码器（Microsoft Store 的「AV1 视频扩展」），所以这里无法预览，下载后 Playnite 里也显示不出来。",
-                "This site serves AVIF images and Windows is missing the AV1 decoder (the \"AV1 Video Extension\" from the Microsoft Store), so they cannot be previewed here and will not render in Playnite either.");
+                "部分图片为 AVIF 等格式，当前 Windows 缺少对应解码器（如 Microsoft Store 的「AV1 视频扩展」），无法预览或保存。",
+                "Some images use AVIF or another format that Windows cannot decode (install the \"AV1 Video Extension\" from Microsoft Store), so they cannot be previewed or saved.");
         }
 
         private void Confirm()
         {
             var candidate = _current >= 0 && _current < _candidates.Count ? _candidates[_current] : null;
-            if (candidate == null || candidate.Game == null) return;
+            // Guard against confirming while the displayed candidate is still loading or unloaded.
+            if (candidate == null || candidate.Game == null || !candidate.Loaded || candidate.Loading) return;
 
+            candidate.SelectedBackground = _selectedBackground;
             Selection = new ManualSelection
             {
                 Game = candidate.Game,
@@ -718,7 +975,7 @@ namespace GalgameMetadata.Playnite
         public static readonly Brush Text = Brush(0xe8, 0xe8, 0xea);
         public static readonly Brush TextDim = Brush(0xa2, 0xa4, 0xac);
         public static readonly Brush Accent = Brush(0x3b, 0x9d, 0xff);
-        public static readonly Brush ItemHover = Brush(0x2b, 0x2d, 0x33);
+        public static readonly Brush ItemHover = Brush(0x2d, 0x2e, 0x33);
         public static readonly Brush ItemSelected = Brush(0x31, 0x3f, 0x59);
 
         public static readonly Style Button = CreateButton(
@@ -746,8 +1003,6 @@ namespace GalgameMetadata.Playnite
 
         private static Style CreateScrollBar()
         {
-            // Built from XAML source at runtime because the compiler cannot see the
-            // PART_Track / Thumb structure otherwise.
             const string markup =
                 "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
                 " xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
@@ -922,12 +1177,13 @@ namespace GalgameMetadata.Playnite
 
             var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
             hoverTrigger.Setters.Add(new Setter(Control.BackgroundProperty, ItemHover));
-            style.Triggers.Add(hoverTrigger);
 
             var selectedTrigger = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
             selectedTrigger.Setters.Add(new Setter(Control.BackgroundProperty, ItemSelected));
-            style.Triggers.Add(selectedTrigger);
+            template.Triggers.Add(selectedTrigger);
+            template.Triggers.Add(hoverTrigger);
 
+            style.Setters.Add(new Setter(Control.TemplateProperty, template));
             return style;
         }
 

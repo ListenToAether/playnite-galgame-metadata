@@ -1,10 +1,10 @@
-using System;
+﻿using System;
 using Playnite.SDK;
 using GalgameMetadata.Playnite;
 
 namespace GalgameMetadata.Kungal
 {
-    /// <summary>Playnite metadata provider for Kungal (鲲galgame), backed by the NextMoe catalog API.</summary>
+    /// <summary>Playnite metadata provider for Kungal (鲲 Galgame), backed by the NextMoe catalog API.</summary>
     public class KungalPlugin : SiteMetadataPlugin
     {
         public override Guid Id

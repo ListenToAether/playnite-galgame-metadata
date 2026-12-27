@@ -1,8 +1,9 @@
 AddonId: YmgalMetadata_2460c7c5-5f79-4ebe-826d-cba2084e2464
 Packages:
-  - Version: 0.10
+  - Version: 1.0
     RequiredApiVersion: 6.15.0
-    ReleaseDate: 2026-10-30
-    PackageUrl: https://github.com/ListenToAether/playnite-galgame-metadata/releases/download/v0.10/YmgalMetadata_2460c7c5-5f79-4ebe-826d-cba2084e2464.pext
+    ReleaseDate: 2026-12-27
+    PackageUrl: https://github.com/ListenToAether/playnite-galgame-metadata/releases/download/v1.0/YmgalMetadata_2460c7c5-5f79-4ebe-826d-cba2084e2464.pext
     Changelog:
-      - 'v0.10：标签不再过滤，按站点原样写入'
+      - '修复相似度算法与单候选误匹配、链接劫持串号问题'
+      - 'Token 提前失效自动刷新与限流退避修复，关闭成人内容时严格过滤 R18，修正链接数量与 STAFF 职务收录'

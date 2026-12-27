@@ -1,6 +1,8 @@
-using System;
+﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -11,11 +13,36 @@ using System.Threading.Tasks;
 
 namespace GalgameMetadata.Shared
 {
+    /// <summary>Classifies scraping failures so callers can react appropriately instead of guessing.</summary>
+    public enum ScrapeErrorKind
+    {
+        Unknown = 0,
+        Network = 1,
+        Timeout = 2,
+        HttpError = 3,
+        RateLimited = 4,
+        Unauthorized = 5,
+        NotFound = 6,
+        ParseError = 7,
+        BadData = 8
+    }
+
     /// <summary>Raised when a site rejects the request or returns unusable data.</summary>
     public class ScrapeException : Exception
     {
-        public ScrapeException(string message) : base(message) { }
-        public ScrapeException(string message, Exception inner) : base(message, inner) { }
+        public ScrapeErrorKind Kind { get; set; }
+        public int? StatusCode { get; set; }
+        public string RetryAfter { get; set; }
+
+        public ScrapeException(string message) : this(message, ScrapeErrorKind.Unknown, null, null) { }
+        public ScrapeException(string message, Exception inner) : this(message, ScrapeErrorKind.Unknown, null, inner) { }
+
+        public ScrapeException(string message, ScrapeErrorKind kind, int? statusCode = null, Exception inner = null)
+            : base(message, inner)
+        {
+            Kind = kind;
+            StatusCode = statusCode;
+        }
     }
 
     public class ScrapedLink
@@ -33,16 +60,16 @@ namespace GalgameMetadata.Shared
     /// </summary>
     public class ScrapedGame
     {
-        public string SourceName { get; set; }      // e.g. "Ymgal"
-        public string SourceId { get; set; }        // native id used by the site
-        public string SiteUrl { get; set; }         // human facing page, stored as a Playnite link
+        public string SourceName { get; set; }
+        public string SourceId { get; set; }
+        public string SiteUrl { get; set; }
 
-        public string Name { get; set; }            // display title chosen according to settings
-        public string OriginalName { get; set; }    // original (usually Japanese) title
-        public string ChineseName { get; set; }     // Chinese localized title, if the site has one
+        public string Name { get; set; }
+        public string OriginalName { get; set; }
+        public string ChineseName { get; set; }
         public List<string> Aliases { get; set; }
 
-        public string Description { get; set; }     // plain text, paragraphs separated by blank lines
+        public string Description { get; set; }
         public List<string> Developers { get; set; }
         public List<string> Publishers { get; set; }
         public List<string> Tags { get; set; }
@@ -58,28 +85,29 @@ namespace GalgameMetadata.Shared
         public string BannerUrl { get; set; }
         public List<string> Screenshots { get; set; }
 
-        public int? CommunityScore { get; set; }    // 0-100, Playnite scale
-        public double? RawScore { get; set; }       // site native score, kept for debugging
+        public int? CommunityScore { get; set; }
+        public double? RawScore { get; set; }
         public bool Nsfw { get; set; }
-        public string AgeRating { get; set; }       // "18+" / "All ages" / null
+        public string AgeRating { get; set; }
         public string Series { get; set; }
 
         public List<ScrapedLink> Links { get; set; }
         public List<ScrapedLink> AssociatedSourceLinks { get; set; }
 
         /// <summary>
-        /// Adds a link unless the url is already present. Playnite shows every link on the game
-        /// details view, so the list is capped to keep scraped pages readable.
+        /// Adds a link unless the url is already present, and only accepts safe URL schemes
+        /// (http/https and common game launchers), rejecting javascript:/file:/data: URLs.
         /// </summary>
         public void AddLink(string name, string url, int max)
         {
-            if (string.IsNullOrEmpty(url)) return;
-            if (Links.Count >= max) return;
+            if (!UrlUtil.IsSafeLinkUrl(url)) return;
+            string cleanUrl = url.Trim();
+            if (max > 0 && Links.Count >= max) return;
             foreach (var existing in Links)
             {
-                if (string.Equals(existing.Url, url, StringComparison.OrdinalIgnoreCase)) return;
+                if (existing != null && string.Equals(existing.Url, cleanUrl, StringComparison.OrdinalIgnoreCase)) return;
             }
-            Links.Add(new ScrapedLink(name, url));
+            Links.Add(new ScrapedLink(string.IsNullOrWhiteSpace(name) ? cleanUrl : name.Trim(), cleanUrl));
         }
 
         public ScrapedGame()
@@ -97,43 +125,77 @@ namespace GalgameMetadata.Shared
         }
     }
 
-    /// <summary>Per host request gate so we never hammer a site (their fair use limits).</summary>
+    /// <summary>
+    /// Per-host request gate that spaces request starts by minIntervalMs.
+    /// Uses one queuing gate per host: cancelled callers leave the queue cleanly and never
+    /// leak future "reservation" slots into other callers (the old bug).
+    /// </summary>
     public static class Throttle
     {
-        private static readonly object Sync = new object();
-        private static readonly Dictionary<string, DateTime> LastCall = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates =
+            new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, DateTime> LastStart = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object LastSync = new object();
 
         public static async Task WaitAsync(Uri uri, int minIntervalMs, CancellationToken cancel)
         {
-            if (minIntervalMs <= 0) return;
-            DateTime due;
-            lock (Sync)
+            if (uri == null) return;
+            if (minIntervalMs <= 0)
             {
-                var host = uri.Host;
-                DateTime last;
-                if (!LastCall.TryGetValue(host, out last)) last = DateTime.MinValue;
-                due = last.AddMilliseconds(minIntervalMs);
-                // Reserve the slot immediately so concurrent callers queue up properly.
-                LastCall[host] = DateTime.UtcNow > due ? DateTime.UtcNow : due;
+                cancel.ThrowIfCancellationRequested();
+                return;
             }
-            var delay = due - DateTime.UtcNow;
-            if (delay.TotalMilliseconds > 0) await Task.Delay(delay, cancel).ConfigureAwait(false);
+
+            var host = uri.Host;
+            var gate = Gates.GetOrAdd(host, delegate { return new SemaphoreSlim(1, 1); });
+
+            await gate.WaitAsync(cancel).ConfigureAwait(false);
+            try
+            {
+                DateTime last;
+                lock (LastSync)
+                {
+                    if (!LastStart.TryGetValue(host, out last)) last = DateTime.MinValue;
+                }
+
+                var earliest = last == DateTime.MinValue ? DateTime.UtcNow : last.AddMilliseconds(minIntervalMs);
+                var delay = earliest - DateTime.UtcNow;
+                if (delay.TotalMilliseconds > 0)
+                {
+                    await Task.Delay(delay, cancel).ConfigureAwait(false);
+                }
+
+                cancel.ThrowIfCancellationRequested();
+                lock (LastSync)
+                {
+                    LastStart[host] = DateTime.UtcNow;
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
         }
     }
 
-    /// <summary>Result of an HTTP GET where error bodies are still interesting.</summary>
+    /// <summary>Result of an HTTP GET where error bodies and status codes are needed.</summary>
     public class HttpResult
     {
         public int StatusCode { get; set; }
         public bool IsSuccess { get; set; }
         public string Body { get; set; }
+        public string RetryAfter { get; set; }
     }
 
-    /// <summary>Small HTTP client shared by all providers.</summary>
+    /// <summary>Small HTTP client shared by all providers, with unified error wrapping and bounded retry/backoff.</summary>
     public static class Http
     {
         public const string DefaultUserAgent =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+        private const int MaxTextBytes = 50 * 1024 * 1024;   // 50 MB safety cap for API payloads
+        private const int MaxImageBytes = 40 * 1024 * 1024;  // 40 MB safety cap for a single image
+        private const int MaxRetryAfterSeconds = 60;         // never sleep longer than 60s on Retry-After
 
         private static readonly HttpClient Client = CreateClient();
         private static readonly object InitSync = new object();
@@ -141,10 +203,9 @@ namespace GalgameMetadata.Shared
 
         private static HttpClient CreateClient()
         {
-            // Playnite runs on .NET Framework 4.6.2+, where TLS 1.2 must be opted into.
             try
             {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11;
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 ServicePointManager.Expect100Continue = false;
             }
             catch { }
@@ -154,7 +215,8 @@ namespace GalgameMetadata.Shared
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
                 AllowAutoRedirect = true,
                 UseCookies = true,
-                CookieContainer = new CookieContainer()
+                CookieContainer = new CookieContainer(),
+                MaxAutomaticRedirections = 8
             };
             var client = new HttpClient(handler);
             client.Timeout = TimeSpan.FromSeconds(45);
@@ -171,10 +233,19 @@ namespace GalgameMetadata.Shared
                 _tlsConfigured = true;
                 try
                 {
-                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11;
+                    // Only opt into TLS 1.2; do not enable obsolete TLS 1.1/1.0 on the host process.
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 }
                 catch { }
             }
+        }
+
+        private sealed class RawResult
+        {
+            public int StatusCode;
+            public bool IsSuccess;
+            public byte[] Bytes;
+            public string RetryAfter;
         }
 
         public static async Task<string> GetStringAsync(
@@ -183,35 +254,12 @@ namespace GalgameMetadata.Shared
             int minIntervalMs = 0,
             CancellationToken cancel = default(CancellationToken))
         {
-            EnsureTls();
-            var uri = new Uri(url);
-            await Throttle.WaitAsync(uri, minIntervalMs, cancel).ConfigureAwait(false);
-
-            using (var request = new HttpRequestMessage(HttpMethod.Get, uri))
+            var result = await GetAsync(url, headers, minIntervalMs, cancel).ConfigureAwait(false);
+            if (!result.IsSuccess)
             {
-                if (headers != null)
-                {
-                    foreach (var kv in headers)
-                    {
-                        if (string.IsNullOrEmpty(kv.Key)) continue;
-                        request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
-                    }
-                }
-                using (var response = await Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancel).ConfigureAwait(false))
-                {
-                    var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        throw new ScrapeException(string.Format(
-                            "{0} returned HTTP {1} ({2}){3}",
-                            uri.Host,
-                            (int)response.StatusCode,
-                            response.ReasonPhrase,
-                            Snippet(body)));
-                    }
-                    return body;
-                }
+                throw BuildHttpException(url, result.StatusCode, result.Body, result.RetryAfter);
             }
+            return result.Body;
         }
 
         public static async Task<JsonValue> GetJsonAsync(
@@ -230,7 +278,7 @@ namespace GalgameMetadata.Shared
             var body = await GetStringAsync(url, h, minIntervalMs, cancel).ConfigureAwait(false);
             JsonValue json;
             if (!JsonValue.TryParse(body, out json) || json == null || json.IsNull)
-                throw new ScrapeException("Response was not valid JSON: " + Snippet(body));
+                throw new ScrapeException("Response was not valid JSON: " + Snippet(body), ScrapeErrorKind.ParseError);
             return json;
         }
 
@@ -240,65 +288,243 @@ namespace GalgameMetadata.Shared
             int minIntervalMs = 0,
             CancellationToken cancel = default(CancellationToken))
         {
-            EnsureTls();
-            var uri = new Uri(url);
-            await Throttle.WaitAsync(uri, minIntervalMs, cancel).ConfigureAwait(false);
-            using (var request = new HttpRequestMessage(HttpMethod.Get, uri))
+            var raw = await SendWithRetryAsync(url, headers, minIntervalMs, cancel, true, MaxImageBytes).ConfigureAwait(false);
+            if (!raw.IsSuccess)
             {
-                if (headers != null)
-                {
-                    foreach (var kv in headers)
-                    {
-                        if (string.IsNullOrEmpty(kv.Key)) continue;
-                        request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
-                    }
-                }
-                using (var response = await Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancel).ConfigureAwait(false))
-                {
-                    if (!response.IsSuccessStatusCode)
-                        throw new ScrapeException(string.Format("{0} image request failed: HTTP {1}", uri.Host, (int)response.StatusCode));
-                    return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                }
+                throw BuildHttpException(url, raw.StatusCode, null, raw.RetryAfter);
             }
+            return raw.Bytes;
         }
 
-        /// <summary>GET that also returns error bodies, since some APIs explain the failure in JSON.</summary>
+        /// <summary>GET that returns error bodies and status codes without throwing on non-2xx HTTP responses.</summary>
         public static async Task<HttpResult> GetAsync(
             string url,
             IDictionary<string, string> headers = null,
             int minIntervalMs = 0,
             CancellationToken cancel = default(CancellationToken))
         {
-            EnsureTls();
-            var uri = new Uri(url);
-            await Throttle.WaitAsync(uri, minIntervalMs, cancel).ConfigureAwait(false);
-            using (var request = new HttpRequestMessage(HttpMethod.Get, uri))
+            var raw = await SendWithRetryAsync(url, headers, minIntervalMs, cancel, false, MaxTextBytes).ConfigureAwait(false);
+            return new HttpResult
             {
-                if (headers != null)
+                StatusCode = raw.StatusCode,
+                IsSuccess = raw.IsSuccess,
+                Body = DecodeText(raw.Bytes),
+                RetryAfter = raw.RetryAfter
+            };
+        }
+
+        public static ScrapeException BuildHttpException(string url, int statusCode, string body, string retryAfter)
+        {
+            string host = url;
+            try { host = new Uri(url).Host; } catch { }
+            ScrapeErrorKind kind;
+            switch (statusCode)
+            {
+                case 401:
+                case 403:
+                    kind = ScrapeErrorKind.Unauthorized;
+                    break;
+                case 404:
+                    kind = ScrapeErrorKind.NotFound;
+                    break;
+                case 429:
+                    kind = ScrapeErrorKind.RateLimited;
+                    break;
+                default:
+                    kind = ScrapeErrorKind.HttpError;
+                    break;
+            }
+            var msg = string.Format("{0} returned HTTP {1}{2}",
+                host, statusCode, kind == ScrapeErrorKind.RateLimited ? " (rate limited)" : string.Empty);
+            if (!string.IsNullOrEmpty(body))
+                msg += " (response: " + Snippet(body, 180) + ")";
+            var ex = new ScrapeException(msg, kind, statusCode);
+            ex.RetryAfter = retryAfter;
+            return ex;
+        }
+
+        private static async Task<RawResult> SendWithRetryAsync(
+            string url,
+            IDictionary<string, string> headers,
+            int minIntervalMs,
+            CancellationToken cancel,
+            bool readAsBytes,
+            long maxBytes)
+        {
+            EnsureTls();
+            Uri uri;
+            try { uri = new Uri(url); }
+            catch (Exception ex) { throw new ScrapeException("Invalid request URL.", ScrapeErrorKind.BadData, null, ex); }
+
+            const int maxAttempts = 3;
+            Exception lastTransient = null;
+
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                await Throttle.WaitAsync(uri, minIntervalMs, cancel).ConfigureAwait(false);
+
+                HttpResponseMessage response = null;
+                try
                 {
-                    foreach (var kv in headers)
+                    using (var request = new HttpRequestMessage(HttpMethod.Get, uri))
                     {
-                        if (string.IsNullOrEmpty(kv.Key)) continue;
-                        request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+                        if (headers != null)
+                        {
+                            foreach (var kv in headers)
+                            {
+                                if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                                try { request.Headers.TryAddWithoutValidation(kv.Key, kv.Value); } catch { }
+                            }
+                        }
+
+                        response = await Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancel).ConfigureAwait(false);
+                    }
+
+                    int statusCode = (int)response.StatusCode;
+                    bool success = response.IsSuccessStatusCode;
+                    string retryAfter = ReadRetryAfterHeader(response);
+
+                    // Read Retry-After from response before deciding to back off on 429 / 5xx.
+                    if (!success && attempt < maxAttempts - 1 && (statusCode == 429 || statusCode == 503))
+                    {
+                        double waitSec;
+                        if (!TryParseSeconds(retryAfter, out waitSec))
+                        {
+                            waitSec = (statusCode == 429) ? 5.0 : 3.0 * (attempt + 1);
+                        }
+                        if (waitSec <= MaxRetryAfterSeconds)
+                        {
+                            response.Dispose();
+                            response = null;
+                            if (waitSec > 0)
+                                await Task.Delay(TimeSpan.FromSeconds(waitSec), cancel).ConfigureAwait(false);
+                            continue;
+                        }
+                        // Long Retry-After (e.g. daily quota exhausted): do not sleep or hammer, return it immediately.
+                    }
+                    else if (!success && attempt < maxAttempts - 1 && statusCode >= 500 && statusCode != 501 && statusCode != 505)
+                    {
+                        response.Dispose();
+                        response = null;
+                        await Task.Delay(TimeSpan.FromSeconds(2 * (attempt + 1)), cancel).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    using (response)
+                    {
+                        var bytes = await ReadBoundedBytesAsync(response.Content, maxBytes, cancel).ConfigureAwait(false);
+                        return new RawResult
+                        {
+                            StatusCode = statusCode,
+                            IsSuccess = success,
+                            Bytes = bytes,
+                            RetryAfter = retryAfter
+                        };
                     }
                 }
-                using (var response = await Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancel).ConfigureAwait(false))
+                catch (OperationCanceledException ex)
                 {
-                    var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    return new HttpResult
-                    {
-                        StatusCode = (int)response.StatusCode,
-                        IsSuccess = response.IsSuccessStatusCode,
-                        Body = body
-                    };
+                    if (response != null) response.Dispose();
+                    // True caller cancellation must always propagate unchanged.
+                    if (cancel.IsCancellationRequested) throw;
+                    // HttpClient.Timeout surfaces as TaskCanceledException: treat as a retryable timeout.
+                    lastTransient = new ScrapeException(
+                        "Request to " + uri.Host + " timed out.", ScrapeErrorKind.Timeout, null, ex);
                 }
+                catch (HttpRequestException ex)
+                {
+                    if (response != null) response.Dispose();
+                    lastTransient = new ScrapeException(
+                        "Network error contacting " + uri.Host + ": " + ex.Message, ScrapeErrorKind.Network, null, ex);
+                }
+
+                if (attempt < maxAttempts - 1)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1.5 * (attempt + 1)), cancel).ConfigureAwait(false);
+                }
+            }
+
+            var lastEx = lastTransient as ScrapeException;
+            if (lastEx != null) throw lastEx;
+            throw new ScrapeException("Request failed after retries.", ScrapeErrorKind.Network, null, lastTransient);
+        }
+
+        private static async Task<byte[]> ReadBoundedBytesAsync(HttpContent content, long maxBytes, CancellationToken cancel)
+        {
+            if (content.Headers.ContentLength.HasValue && content.Headers.ContentLength.Value > maxBytes)
+                throw new ScrapeException("HTTP response is too large (exceeds " + (maxBytes / (1024 * 1024)) + " MB).", ScrapeErrorKind.BadData);
+
+            using (var stream = await content.ReadAsStreamAsync().ConfigureAwait(false))
+            using (var ms = new MemoryStream())
+            {
+                var buffer = new byte[16384];
+                long total = 0;
+                while (true)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    int read = await stream.ReadAsync(buffer, 0, buffer.Length, cancel).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    total += read;
+                    if (total > maxBytes)
+                        throw new ScrapeException("HTTP response exceeded the maximum size limit.", ScrapeErrorKind.BadData);
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
             }
         }
 
-        private static string Snippet(string body)        {
+        private static string DecodeText(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return string.Empty;
+            using (var ms = new MemoryStream(bytes))
+            using (var reader = new StreamReader(ms, Encoding.UTF8, true))
+            {
+                return reader.ReadToEnd();
+            }
+        }
+
+        private static string ReadRetryAfterHeader(HttpResponseMessage response)
+        {
+            if (response == null) return null;
+            IEnumerable<string> values;
+            if (response.Headers.TryGetValues("Retry-After", out values))
+            {
+                foreach (var v in values) if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+            }
+            return null;
+        }
+
+        private static bool TryParseSeconds(string retryAfter, out double seconds)
+        {
+            seconds = 0;
+            if (string.IsNullOrWhiteSpace(retryAfter)) return false;
+            double numeric;
+            if (double.TryParse(retryAfter.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out numeric) && numeric >= 0)
+            {
+                seconds = numeric;
+                return true;
+            }
+            DateTimeOffset when;
+            if (DateTimeOffset.TryParse(retryAfter, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out when))
+            {
+                seconds = (when.UtcDateTime - DateTime.UtcNow).TotalSeconds;
+                if (seconds < 0) seconds = 0;
+                return true;
+            }
+            return false;
+        }
+
+        private static string Snippet(string body)
+        {
+            return Snippet(body, 200);
+        }
+
+        private static string Snippet(string body, int maxLen)
+        {
             if (string.IsNullOrEmpty(body)) return string.Empty;
             var text = body.Replace("\r", " ").Replace("\n", " ").Trim();
-            if (text.Length > 200) text = text.Substring(0, 200) + "...";
+            if (text.Length > maxLen) text = text.Substring(0, maxLen) + "...";
             return text.Length == 0 ? string.Empty : ": " + text;
         }
     }
@@ -318,10 +544,13 @@ namespace GalgameMetadata.Shared
             '\u3014', '\u3015', '\uff5f', '\uff60'
         };
 
+        private static readonly HashSet<char> StripSet;
         private static readonly Dictionary<char, char> WidthMap = new Dictionary<char, char>();
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(3);
 
         static Text()
         {
+            StripSet = new HashSet<char>(StripChars);
             for (char c = '\uff01'; c <= '\uff5e'; c++)
                 WidthMap[c] = (char)(c - 0xFEE0);
             WidthMap['\u3000'] = ' ';
@@ -338,13 +567,13 @@ namespace GalgameMetadata.Shared
                 char mapped;
                 if (WidthMap.TryGetValue(c, out mapped)) c = mapped;
                 if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                if (Array.IndexOf(StripChars, c) >= 0) continue;
+                if (StripSet.Contains(c)) continue;
                 sb.Append(c);
             }
             return sb.ToString();
         }
 
-        /// <summary>Dice coefficient over character bigrams, 0..1.</summary>
+        /// <summary>Dice coefficient over character bigrams (true formula) plus conservative containment bonus.</summary>
         public static double Similarity(string a, string b)
         {
             var x = Normalize(a);
@@ -352,16 +581,21 @@ namespace GalgameMetadata.Shared
             if (x.Length == 0 || y.Length == 0) return 0;
             if (x == y) return 1.0;
 
+            int xCount = x.Length - 1;
+            int yCount = y.Length - 1;
+            // With a single character after normalization there are no bigrams: do not invent matches.
+            if (xCount == 0 || yCount == 0) return 0;
+
             var grams = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (int i = 0; i + 1 < x.Length; i++)
+            for (int i = 0; i < xCount; i++)
             {
                 var g = x.Substring(i, 2);
                 int n;
                 grams.TryGetValue(g, out n);
                 grams[g] = n + 1;
             }
-            int hits = 0, total = 0;
-            for (int i = 0; i + 1 < y.Length; i++)
+            int hits = 0;
+            for (int i = 0; i < yCount; i++)
             {
                 var g = y.Substring(i, 2);
                 int n;
@@ -370,36 +604,52 @@ namespace GalgameMetadata.Shared
                     grams[g] = n - 1;
                     hits++;
                 }
-                total++;
             }
-            if (total == 0) return 0;
-            double dice = (2.0 * hits) / (grams.Values.Sum() + hits + (total - hits));
-            // Containment helps short queries inside long titles.
-            if (x.IndexOf(y, StringComparison.Ordinal) >= 0 || y.IndexOf(x, StringComparison.Ordinal) >= 0)
-                dice = Math.Max(dice, 0.85);
-            return Math.Min(1.0, dice);
+
+            // True Dice denominator is (x bigram count + y bigram count).
+            double dice = (2.0 * hits) / (double)(xCount + yCount);
+
+            // Containment: only for strings of at least 2 normalized characters, and scaled by coverage
+            // so short prefixes cannot masquerade as an exact (>=0.85) match.
+            if (x.Length >= 2 && y.Length >= 2 &&
+                (x.IndexOf(y, StringComparison.Ordinal) >= 0 || y.IndexOf(x, StringComparison.Ordinal) >= 0))
+            {
+                double ratio = (double)Math.Min(x.Length, y.Length) / Math.Max(x.Length, y.Length);
+                double containmentScore = 0.50 + 0.30 * ratio;
+                dice = Math.Max(dice, containmentScore);
+            }
+
+            return Math.Min(1.0, Math.Max(0.0, dice));
         }
 
         /// <summary>Picks the best matching item, or -1 when nothing is similar enough.</summary>
-        public static int BestIndex<T>(IList<T> items, Func<T, IEnumerable<string>> names, string query, double threshold = 0.45)
+        public static int BestIndex<T>(IList<T> items, Func<T, IEnumerable<string>> names, string query, double threshold)
         {
+            double ignored;
+            return BestIndex(items, names, query, threshold, out ignored);
+        }
+
+        public static int BestIndex<T>(IList<T> items, Func<T, IEnumerable<string>> names, string query, double threshold, out double bestRawScore)
+        {
+            bestRawScore = 0;
             if (items == null || items.Count == 0) return -1;
             int best = -1;
-            double bestScore = 0;
+            double bestScore = -1;
             for (int i = 0; i < items.Count; i++)
             {
                 double score = 0;
-                foreach (var name in names(items[i]))
+                var candidateNames = names != null ? names(items[i]) : null;
+                if (candidateNames == null) continue;
+                foreach (var name in candidateNames)
                 {
                     if (string.IsNullOrEmpty(name)) continue;
                     score = Math.Max(score, Similarity(name, query));
                 }
-                // Small preference for earlier hits, sites order by relevance.
-                score -= i * 0.01;
-                if (score > bestScore)
+                if (score > bestScore + 1e-9)
                 {
                     bestScore = score;
                     best = i;
+                    bestRawScore = score;
                 }
             }
             return bestScore >= threshold ? best : -1;
@@ -408,35 +658,44 @@ namespace GalgameMetadata.Shared
         public static string StripHtml(string html)
         {
             if (string.IsNullOrEmpty(html)) return null;
-            var text = html;
-            // Convert common block tags to newlines before removing markup.
-            text = System.Text.RegularExpressions.Regex.Replace(text, "(?i)<br\\s*/?>", "\n", System.Text.RegularExpressions.RegexOptions.None);
-            text = System.Text.RegularExpressions.Regex.Replace(text, "(?i)</p\\s*>", "\n\n", System.Text.RegularExpressions.RegexOptions.None);
-            text = System.Text.RegularExpressions.Regex.Replace(text, "(?i)<li[^>]*>", "\n- ", System.Text.RegularExpressions.RegexOptions.None);
-            text = System.Text.RegularExpressions.Regex.Replace(text, "<[^>]+>", string.Empty, System.Text.RegularExpressions.RegexOptions.None);
-            text = WebUtility.HtmlDecode(text);
-            return CleanDescription(text);
+            try
+            {
+                var text = html;
+                text = Regex.Replace(text, @"(?i)<br\s*/?>", "\n", RegexOptions.None, RegexTimeout);
+                text = Regex.Replace(text, @"(?i)</p\s*>", "\n\n", RegexOptions.None, RegexTimeout);
+                text = Regex.Replace(text, @"(?i)<li[^>]*>", "\n- ", RegexOptions.None, RegexTimeout);
+                text = Regex.Replace(text, "<[^>]+>", string.Empty, RegexOptions.None, RegexTimeout);
+                text = WebUtility.HtmlDecode(text);
+                return CleanDescription(text);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return CleanDescription(Regex.Replace(html, "<[^>]+>", string.Empty));
+            }
         }
 
         /// <summary>Removes BBCode and Markdown link syntax while keeping readable text.</summary>
         public static string StripMarkup(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
-            var value = text;
-            value = Regex.Replace(value, @"\[url=[^\]]*\]", string.Empty, RegexOptions.IgnoreCase);
-            value = Regex.Replace(value, @"\[/url\]", string.Empty, RegexOptions.IgnoreCase);
-            value = Regex.Replace(value, @"\[/?(?:b|i|u|s|quote|code|spoiler|spoilerbox|size|color|font|center|left|right|list|\*|img)[^\]\[]*\]",
-                string.Empty, RegexOptions.IgnoreCase);
-            // [label](url) -> label
-            value = Regex.Replace(value, @"\[([^\]]+)\]\([^)]*\)", "$1");
-            // emphasis markers left behind by markdown
-            value = Regex.Replace(value, @"\*\*|__|\\\r?\n", string.Empty);
-            // lines that only contain a bare backslash used as a spacer
-            value = Regex.Replace(value, @"(?m)^[ \t]*\\[ \t]*$", string.Empty);
-            return value;
+            try
+            {
+                var value = text;
+                value = Regex.Replace(value, @"\[url=[^\]]*\]", string.Empty, RegexOptions.IgnoreCase, RegexTimeout);
+                value = Regex.Replace(value, @"\[/url\]", string.Empty, RegexOptions.IgnoreCase, RegexTimeout);
+                value = Regex.Replace(value, @"\[/?(?:b|i|u|s|quote|code|spoiler|spoilerbox|size|color|font|center|left|right|list|\*|img)[^\]\[]*\]",
+                    string.Empty, RegexOptions.IgnoreCase, RegexTimeout);
+                value = Regex.Replace(value, @"\[([^\]]+)\]\([^)]*\)", "$1", RegexOptions.None, RegexTimeout);
+                value = Regex.Replace(value, @"\*\*|__|\\\r?\n", string.Empty, RegexOptions.None, RegexTimeout);
+                value = Regex.Replace(value, @"(?m)^[ \t]*\\[ \t]*$", string.Empty, RegexOptions.None, RegexTimeout);
+                return value;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return text;
+            }
         }
 
-        /// <summary>Normalises newlines, trims trailing spaces and collapses blank line runs.</summary>
         public static string CleanDescription(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
@@ -463,23 +722,25 @@ namespace GalgameMetadata.Shared
             return result.Length == 0 ? null : result;
         }
 
-        /// <summary>
-        /// Cleans a description that can arrive as plain text, as BBCode/markdown or as HTML,
-        /// so every source hands Playnite the same plain text with normal line breaks.
-        /// </summary>
         public static string CleanBlock(string value)
         {
             if (string.IsNullOrEmpty(value)) return null;
-            var looksLikeHtml = Regex.IsMatch(value,
-                @"<\s*/?\s*(?:br|p|div|span|li|ul|ol|a|b|i|u|em|strong|h[1-6])\b[^>]*>",
-                RegexOptions.IgnoreCase);
+            bool looksLikeHtml;
+            try
+            {
+                // Do not allow spaces after '<' so plain-text math like "a < p" is never mistaken for HTML.
+                looksLikeHtml = Regex.IsMatch(value,
+                    @"</?(?:br|p|div|span|li|ul|ol|a|b|i|u|em|strong|h[1-6])\b[^>]*>",
+                    RegexOptions.IgnoreCase, RegexTimeout);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                looksLikeHtml = false;
+            }
             return looksLikeHtml ? StripHtml(value) : CleanDescription(StripMarkup(value));
         }
 
-        /// <summary>
-        /// Turns a plain text description into the HTML Playnite renders inside the description box.
-        /// Playnite collapses raw newlines, so every line break has to be an explicit &lt;br&gt;.
-        /// </summary>
+        /// <summary>Turns plain text into HTML Playnite renders (escaping &lt;, &gt;, &amp; and converting line breaks).</summary>
         public static string ToHtml(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
@@ -489,23 +750,11 @@ namespace GalgameMetadata.Shared
             {
                 switch (c)
                 {
-                    case '&':
-                        sb.Append("&amp;");
-                        break;
-                    case '<':
-                        sb.Append("&lt;");
-                        break;
-                    case '>':
-                        sb.Append("&gt;");
-                        break;
-                    case '\n':
-                        // Keep the newline after the tag: Playnite ignores it when rendering the HTML,
-                        // but it keeps the stored description readable in the plain text editor.
-                        sb.Append("<br>\n");
-                        break;
-                    default:
-                        sb.Append(c);
-                        break;
+                    case '&': sb.Append("&amp;"); break;
+                    case '<': sb.Append("&lt;"); break;
+                    case '>': sb.Append("&gt;"); break;
+                    case '\n': sb.Append("<br>\n"); break;
+                    default: sb.Append(c); break;
                 }
             }
             return sb.ToString();
@@ -528,7 +777,7 @@ namespace GalgameMetadata.Shared
             return null;
         }
 
-        /// <summary>Parses "2016-07-01", "2016/7/1", "2016-07", "2016" or ISO timestamps.</summary>
+        /// <summary>Parses "2016-07-01", "2016/7/1", "2016年7月1日", "2016-07", "2016" or ISO timestamps safely.</summary>
         public static void ParseDate(string value, out int? year, out int? month, out int? day)
         {
             year = null; month = null; day = null;
@@ -536,27 +785,39 @@ namespace GalgameMetadata.Shared
             var s = value.Trim();
             int t = s.IndexOf('T');
             if (t > 0) s = s.Substring(0, t);
+            s = s.Replace('年', '-').Replace('月', '-').Replace("日", string.Empty);
             s = s.Replace('/', '-').Replace('.', '-');
             var parts = s.Split(new[] { '-' }, StringSplitOptions.RemoveEmptyEntries);
+
             int y, m, d;
-            if (parts.Length >= 1 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out y) && y > 1900 && y < 2200) year = y;
-            if (parts.Length >= 2 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out m) && m >= 1 && m <= 12) month = m;
-            if (parts.Length >= 3)
+            if (parts.Length >= 1 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out y) && y > 1900 && y < 2200)
+                year = y;
+            else
+                return; // no valid year -> do not emit orphan month/day
+
+            if (parts.Length >= 2 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out m) && m >= 1 && m <= 12)
+                month = m;
+
+            if (month.HasValue && parts.Length >= 3)
             {
                 var dayPart = parts[2];
                 int keep = 0;
                 while (keep < dayPart.Length && char.IsDigit(dayPart[keep])) keep++;
-                if (keep > 0 && int.TryParse(dayPart.Substring(0, keep), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 1 && d <= 31) day = d;
+                if (keep > 0 && int.TryParse(dayPart.Substring(0, keep), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) &&
+                    d >= 1 && d <= DateTime.DaysInMonth(year.Value, month.Value))
+                {
+                    day = d;
+                }
             }
         }
 
-        /// <summary>Maps a 0..max site score onto Playnite's 0..100 community score.</summary>
         public static int? ScoreToHundred(double? value, double max)
         {
             if (!value.HasValue || max <= 0) return null;
             if (value.Value <= 0) return null;
             var scaled = value.Value / max * 100.0;
             if (scaled > 100) scaled = 100;
+            if (scaled < 0) scaled = 0;
             return (int)Math.Round(scaled);
         }
     }
@@ -566,14 +827,41 @@ namespace GalgameMetadata.Shared
     {
         public static async Task<byte[]> TryDownload(string url, string referer, CancellationToken cancel)
         {
+            return await TryDownload(url, referer, cancel, 100).ConfigureAwait(false);
+        }
+
+        public static async Task<byte[]> TryDownload(string url, string referer, CancellationToken cancel, int minIntervalMs)
+        {
             if (string.IsNullOrWhiteSpace(url)) return null;
             try
             {
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (!string.IsNullOrEmpty(referer)) headers["Referer"] = referer;
-                return await Http.GetBytesAsync(url.Trim(), headers, 0, cancel).ConfigureAwait(false);
+                // Per-image timeout of 25 seconds (linked with the caller's cancellation token).
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                {
+                    linkedCts.CancelAfter(TimeSpan.FromSeconds(25));
+                    try
+                    {
+                        return await Http.GetBytesAsync(url.Trim(), headers, minIntervalMs, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (cancel.IsCancellationRequested) throw;
+                        // Per-image timeout only: treat missing image gracefully.
+                        return null;
+                    }
+                }
             }
-            catch
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (ScrapeException)
+            {
+                return null;
+            }
+            catch (Exception)
             {
                 return null;
             }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -9,13 +9,19 @@ namespace GalgameMetadata.Kungal
 {
     /// <summary>
     /// Kungal (https://www.kungal.com) publishes its catalogue through the NextMoe catalog API.
-    /// Anonymous access works; the API asks for a lenient rate limit and for nsfw=true to include R18 works.
+    /// Anonymous access works; official anonymous quota is 30 requests/minute and 1,000 requests/day.
     /// </summary>
     public class KungalSource : ISiteSource
     {
         private const string ApiBase = "https://api.nextmoe.dev/v2/catalog";
-        private const int MinIntervalMs = 850;
-        private const string DetailIncludes = "titles,refs,intros,companies,ratings,tags,playtimes,releases,screenshots";
+
+        // Official anonymous quota is 30 req/min and 1,000 req/day. 2100 ms spaces requests to ~28.5 req/min
+        // with a safety margin so an anonymous IP / IPv6 /64 is not pushed into 429s or daily-quota exhaustion.
+        private const int MinIntervalMs = 2100;
+
+        // Verified against NextMoe docs (shaping.md: detail-only token) and a live detail request (HTTP 200):
+        // "links" carries ready-to-open { source, url, is_identity, page_id } objects (detail endpoint only).
+        private const string DetailIncludes = "titles,refs,links,intros,companies,ratings,tags,playtimes,releases,screenshots";
 
         public string Name { get { return "Kungal"; } }
         public string SiteKey { get { return "Kungal"; } }
@@ -23,9 +29,13 @@ namespace GalgameMetadata.Kungal
 
         public bool TryParseId(string url, out string id)
         {
-            id = UrlUtil.Match(url, @"kungal\.com/galgame/(\d+)")
-                 ?? UrlUtil.Match(url, @"nextmoe\.dev/[^\s]*?/works/([A-Za-z0-9]+)");
-            return id != null;
+            id = null;
+            if (UrlUtil.TryMatchSiteUrl(url, new[] { "kungal.com" }, @"^/galgame/(\d+)(?:/|$)", out id))
+                return true;
+            if (UrlUtil.TryMatchSiteUrl(url, new[] { "nextmoe.dev", "nextmoe.com" },
+                    @"^/(?:(?:v\d+)/)?(?:(?:catalog)/)?works/([A-Za-z0-9]+)(?:/|$)", out id))
+                return true;
+            return false;
         }
 
         public string PageUrl(string id)
@@ -55,6 +65,13 @@ namespace GalgameMetadata.Kungal
             var hits = new List<SearchHit>();
             foreach (var item in J.Arr(json, "items"))
             {
+                if (!options.IncludeNsfw)
+                {
+                    if (string.Equals(J.Str(item, "content_rating"), "r18", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(J.Str(item, "content_limit"), "nsfw", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
                 var medium = J.Str(item, "medium");
                 if (!string.IsNullOrEmpty(medium) &&
                     !string.Equals(medium, "galgame", StringComparison.OrdinalIgnoreCase) &&
@@ -69,7 +86,7 @@ namespace GalgameMetadata.Kungal
 
                 var original = J.Str(item, "display_name");
                 var chinese = J.Str(item, "localized.zh-Hans.value");
-                var developer = FirstCompany(item, "developer") ?? FirstCompany(item, "publisher");
+                var developer = FirstCompanyMulti(item, "developer", "brand", "circle", "publisher");
 
                 hits.Add(new SearchHit
                 {
@@ -90,6 +107,16 @@ namespace GalgameMetadata.Kungal
             return hits;
         }
 
+        private static string FirstCompanyMulti(JsonValue work, params string[] roles)
+        {
+            foreach (var role in roles)
+            {
+                var name = FirstCompany(work, role);
+                if (!string.IsNullOrEmpty(name)) return name;
+            }
+            return null;
+        }
+
         private static string FirstCompany(JsonValue work, string role)
         {
             foreach (var company in J.Arr(work, "companies"))
@@ -102,20 +129,22 @@ namespace GalgameMetadata.Kungal
         }
 
         /// <summary>Loads a work, following merged-entity redirects (the API answers 404 + current_id).</summary>
-        private async Task<JsonValue> GetWorkAsync(string id, CancellationToken cancel)
+        private async Task<JsonValue> GetWorkAsync(string id, FetchOptions options, CancellationToken cancel)
         {
             var current = id;
             for (var hop = 0; hop < 4; hop++)
             {
                 var url = ApiBase + "/works/" + Uri.EscapeDataString(current) +
-                          "?include=" + DetailIncludes + "&nsfw=true&spoiler=none";
+                          "?include=" + DetailIncludes +
+                          "&nsfw=" + (options.IncludeNsfw ? "true" : "false") +
+                          "&spoiler=none";
                 var response = await Http.GetAsync(url, Headers(), MinIntervalMs, cancel).ConfigureAwait(false);
 
                 if (response.IsSuccess)
                 {
                     JsonValue json;
                     if (!JsonValue.TryParse(response.Body, out json) || json == null || !json.IsObject)
-                        throw new ScrapeException("Kungal returned an unreadable work payload.");
+                        throw new ScrapeException("Kungal returned an unreadable work payload.", ScrapeErrorKind.ParseError);
                     return json;
                 }
 
@@ -127,12 +156,12 @@ namespace GalgameMetadata.Kungal
                         current = moved;
                         continue;
                     }
-                    throw new ScrapeException("Kungal has no work with id " + current + ".");
                 }
 
-                throw new ScrapeException(string.Format("Kungal API returned HTTP {0}.", response.StatusCode));
+                // Maps 404 -> NotFound, 429 -> RateLimited, 401/403 -> Unauthorized for upstream handling.
+                throw Http.BuildHttpException(url, response.StatusCode, response.Body, response.RetryAfter);
             }
-            throw new ScrapeException("Kungal kept redirecting to another work id.");
+            throw new ScrapeException("Kungal kept redirecting to another work id.", ScrapeErrorKind.BadData);
         }
 
         private static string ParseMergedTarget(string body)
@@ -148,13 +177,29 @@ namespace GalgameMetadata.Kungal
         {
             if (hit == null || string.IsNullOrEmpty(hit.Id)) throw new ScrapeException("Kungal: no work id to load.");
 
-            var work = await GetWorkAsync(hit.Id, cancel).ConfigureAwait(false);
+            var work = await GetWorkAsync(hit.Id, options, cancel).ConfigureAwait(false);
             var id = J.Str(work, "id") ?? hit.Id;
+
+            var isAdult = string.Equals(J.Str(work, "content_rating"), "r18", StringComparison.OrdinalIgnoreCase);
+            var contentLimit = J.Str(work, "content_limit");
+            if (!options.IncludeNsfw &&
+                (isAdult || string.Equals(contentLimit, "nsfw", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ScrapeException(
+                    L.T("该作品为成人向（R18）或受限展示作品，而当前设置未包含成人作品，已跳过以避免误写入。如需刮削请在插件设置中开启「包含成人作品」。",
+                        "This work is adult-only (R18) or marked NSFW and adult content is disabled in settings, so it was skipped to avoid incorrect metadata. Enable \"Include adult content\" in plugin settings to scrape it."),
+                    ScrapeErrorKind.BadData);
+            }
 
             var original = J.Str(work, "display_name");
             var chinese = J.Str(work, "localized.zh-Hans.value");
             var english = J.Str(work, "localized.en.value");
             var latin = J.Str(work, "latin");
+
+            var coverUrl = J.Str(work, "cover.url");
+            var coverSexual = J.Str(work, "cover.sexual");
+            if (!options.IncludeNsfw && string.Equals(coverSexual, "explicit", StringComparison.OrdinalIgnoreCase))
+                coverUrl = null;
 
             var game = new ScrapedGame
             {
@@ -167,7 +212,7 @@ namespace GalgameMetadata.Kungal
                     ? Text.FirstNonEmpty(chinese, original, english)
                     : Text.FirstNonEmpty(original, chinese, english),
                 Description = PickIntro(work, options),
-                CoverUrl = J.Str(work, "cover.url"),
+                CoverUrl = coverUrl,
                 BannerUrl = J.Str(work, "banner.url")
             };
 
@@ -177,7 +222,6 @@ namespace GalgameMetadata.Kungal
             game.Month = month;
             game.Day = day;
 
-            var isAdult = string.Equals(J.Str(work, "content_rating"), "r18", StringComparison.OrdinalIgnoreCase);
             game.Nsfw = isAdult;
             game.AgeRating = isAdult ? "18+" : null;
 
@@ -228,6 +272,8 @@ namespace GalgameMetadata.Kungal
         /// <summary>
         /// NextMoe exposes the full screenshot set (include=screenshots, typically 20+ 1920x1080 images,
         /// mostly mirrored from VNDB) - that is the CG gallery the picker window shows on the right.
+        /// When NSFW is off, only "explicit" screenshots are dropped ("safe" and "suggestive" are kept),
+        /// and BannerUrl is never allowed to point at an explicit or unclassified banner.
         /// </summary>
         private static void AddScreenshots(ScrapedGame game, JsonValue work, FetchOptions options)
         {
@@ -236,28 +282,64 @@ namespace GalgameMetadata.Kungal
                 var url = J.Str(shot, "url");
                 if (string.IsNullOrWhiteSpace(url)) continue;
                 var sexual = J.Str(shot, "sexual");
-                if (!options.IncludeNsfw && !string.IsNullOrEmpty(sexual)
-                    && !string.Equals(sexual, "safe", StringComparison.OrdinalIgnoreCase))
-                {
+                if (!options.IncludeNsfw && string.Equals(sexual, "explicit", StringComparison.OrdinalIgnoreCase))
                     continue;
-                }
                 if (!game.Screenshots.Contains(url)) game.Screenshots.Add(url);
             }
 
-            if (string.IsNullOrEmpty(game.BannerUrl) && game.Screenshots.Count > 0)
+            if (!options.IncludeNsfw)
             {
-                game.BannerUrl = game.Screenshots[0];
+                var bannerSexual = J.Str(work, "banner.sexual");
+                if (string.IsNullOrEmpty(bannerSexual) ||
+                    string.Equals(bannerSexual, "explicit", StringComparison.OrdinalIgnoreCase))
+                {
+                    game.BannerUrl = null;
+                }
+            }
+
+            if (string.IsNullOrEmpty(game.BannerUrl))
+            {
+                game.BannerUrl = game.Screenshots.Count > 0 ? game.Screenshots[0] : null;
             }
         }
 
         private static string PickIntro(JsonValue work, FetchOptions options)
         {
-            var languages = options.PreferChineseDescription
-                ? new[] { "zh-Hans", "zh-Hant", "ja", "en" }
-                : new[] { "ja", "zh-Hans", "zh-Hant", "en" };
+            var originalLang = J.Str(work, "olang");
+            var supported = new[] { "zh-Hans", "zh-Hant", "ja", "en" };
+            string matchedOriginal = null;
+            if (!string.IsNullOrEmpty(originalLang))
+            {
+                foreach (var lang in supported)
+                {
+                    if (string.Equals(originalLang, lang, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedOriginal = lang;
+                        break;
+                    }
+                }
+            }
 
+            List<string> languages;
+            if (options.PreferChineseDescription)
+            {
+                languages = new List<string> { "zh-Hans", "zh-Hant" };
+                if (matchedOriginal != null) languages.Add(matchedOriginal);
+                languages.Add("ja");
+                languages.Add("en");
+            }
+            else
+            {
+                languages = new List<string>();
+                if (matchedOriginal != null) languages.Add(matchedOriginal);
+                languages.Add("zh-Hans");
+                languages.Add("ja");
+                languages.Add("en");
+            }
+
+            var ordered = languages.Distinct().ToList();
             var intros = J.Arr(work, "intros").ToList();
-            foreach (var language in languages)
+            foreach (var language in ordered)
             {
                 foreach (var intro in intros)
                 {
@@ -281,7 +363,9 @@ namespace GalgameMetadata.Kungal
                     : Text.FirstNonEmpty(original, chinese);
                 if (string.IsNullOrEmpty(name)) continue;
 
-                if (string.Equals(role, "developer", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(role, "developer", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(role, "brand", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(role, "circle", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!game.Developers.Contains(name)) game.Developers.Add(name);
                 }
@@ -290,25 +374,6 @@ namespace GalgameMetadata.Kungal
                     if (!game.Publishers.Contains(name)) game.Publishers.Add(name);
                 }
             }
-        }
-
-        /// <summary>Company names that NextMoe also publishes as tags (e.g. 柚子社, ゆずソフト).</summary>
-        private static HashSet<string> CompanyNames(JsonValue work)
-        {
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var company in J.Arr(work, "companies"))
-            {
-                foreach (var key in new[] { "display_name", "localized.zh-Hans.value", "localized.ja.value", "latin" })
-                {
-                    var value = J.Str(company, key);
-                    if (!string.IsNullOrWhiteSpace(value)) names.Add(value.Trim());
-                }
-                foreach (var alias in J.StrList(company, "aliases"))
-                {
-                    if (!string.IsNullOrWhiteSpace(alias)) names.Add(alias.Trim());
-                }
-            }
-            return names;
         }
 
         private static void ApplyScore(ScrapedGame game, JsonValue work)
@@ -337,9 +402,32 @@ namespace GalgameMetadata.Kungal
 
         private void AddLinks(ScrapedGame game, JsonValue work, string id)
         {
-            game.AddLink("Kungal", PageUrl(id), 12);
+            const int maxLinks = 12;
+            game.AddLink("Kungal", PageUrl(id), maxLinks);
 
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Collect best candidate URL per source so we never emit duplicate entries
+            // (e.g. two HowLongToBeat links or five store pages all labelled "Official Site").
+            var bySource = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // Official "links" block carries directly openable URLs ({ source, url, is_identity, page_id }).
+            foreach (var link in J.Arr(work, "links"))
+            {
+                var source = J.Str(link, "source");
+                var url = J.Str(link, "url");
+                if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(url) || !UrlUtil.IsSafeLinkUrl(url)) continue;
+                if (!IsWebPageUrl(url)) continue;
+                if (string.Equals(source, "vndb", StringComparison.OrdinalIgnoreCase) &&
+                    url.IndexOf("vndb.org/r", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    // Skip VNDB release links (r12345); only the work link is useful on the game page.
+                    continue;
+                }
+                string existing;
+                if (!bySource.TryGetValue(source, out existing) || IsPreferredLinkCandidate(source, url, existing))
+                    bySource[source] = url.Trim();
+            }
+
+            // Supplement from "refs".
             foreach (var reference in J.Arr(work, "refs"))
             {
                 var source = J.Str(reference, "source");
@@ -348,12 +436,78 @@ namespace GalgameMetadata.Kungal
                 // VNDB refs also list every release (r12345); only the work entry is a useful link.
                 if (string.Equals(source, "vndb", StringComparison.OrdinalIgnoreCase) &&
                     !externalId.StartsWith("v", StringComparison.OrdinalIgnoreCase)) continue;
-                if (!seen.Add(source)) continue;
-                var url = ExternalUrl(source, externalId);
-                if (string.IsNullOrEmpty(url)) continue;
-                game.AddLink(Label(source), url, 12);
-                game.AssociatedSourceLinks.Add(new ScrapedLink(Label(source), url));
+
+                if (bySource.ContainsKey(source)) continue;
+
+                var isWebRef = string.Equals(source, "web", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(source, "official_site", StringComparison.OrdinalIgnoreCase);
+                string url;
+                if (isWebRef)
+                {
+                    if (!externalId.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                        !externalId.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
+                    url = externalId.Trim();
+                }
+                else
+                {
+                    url = ExternalUrl(source, externalId);
+                }
+
+                if (!IsWebPageUrl(url)) continue;
+                bySource[source] = url;
             }
+
+            // Order per documented rule: Site -> VNDB -> Bangumi -> Steam -> Official site -> Stores -> Others.
+            var orderedSources = new[] { "vndb", "bangumi", "steam", "official_site", "dlsite", "dmm", "erogamescape", "getchu", "howlongtobeat", "web" };
+            foreach (var sourceKey in orderedSources)
+            {
+                string url;
+                if (!bySource.TryGetValue(sourceKey, out url)) continue;
+                var label = Label(sourceKey);
+                game.AddLink(label, url, maxLinks);
+                AddAssociatedLink(game, label, url);
+            }
+
+            // Remaining safe sources after the prioritized ones (deduped by source).
+            foreach (var kv in bySource)
+            {
+                if (orderedSources.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)) continue;
+                game.AddLink(Label(kv.Key), kv.Value, maxLinks);
+                AddAssociatedLink(game, Label(kv.Key), kv.Value);
+            }
+        }
+
+        private static bool IsWebPageUrl(string url)
+        {
+            if (!UrlUtil.IsSafeLinkUrl(url)) return false;
+            var clean = url.Trim();
+            int q = clean.IndexOfAny(new[] { '?', '#' });
+            if (q >= 0) clean = clean.Substring(0, q);
+            string[] badExtensions = { ".7z", ".zip", ".rar", ".exe", ".msi", ".torrent", ".tar", ".gz", ".bz2", ".apk" };
+            foreach (var ext in badExtensions)
+            {
+                if (clean.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+
+        private static bool IsPreferredLinkCandidate(string source, string newUrl, string currentUrl)
+        {
+            // Prefer a shorter root/official page over deep store pages when picking the single official site link.
+            if (string.Equals(source, "official_site", StringComparison.OrdinalIgnoreCase))
+            {
+                return newUrl.Length < currentUrl.Length;
+            }
+            return false;
+        }
+
+        private static void AddAssociatedLink(ScrapedGame game, string label, string url)
+        {
+            foreach (var existing in game.AssociatedSourceLinks)
+            {
+                if (existing != null && string.Equals(existing.Url, url, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            game.AssociatedSourceLinks.Add(new ScrapedLink(label, url));
         }
 
         private static string Label(string source)
@@ -368,6 +522,8 @@ namespace GalgameMetadata.Kungal
                 case "getchu": return "Getchu";
                 case "dmm": return "DMM";
                 case "howlongtobeat": return "HowLongToBeat";
+                case "web": return "Website";
+                case "official_site": return "Official Site";
                 default: return source;
             }
         }

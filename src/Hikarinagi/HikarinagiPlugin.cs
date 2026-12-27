@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Playnite.SDK;
 using GalgameMetadata.Playnite;
 

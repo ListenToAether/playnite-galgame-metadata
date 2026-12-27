@@ -1,26 +1,26 @@
-using System;
+﻿using System;
 
 namespace GalgameMetadata.Shared
 {
     /// <summary>
-    /// Minimal two-language string table for the plugin UI (settings view and the
-    /// manual selection window). The selected language is stored per plugin in
-    /// PluginSettings.UiLanguage and applied whenever a view is created.
+    /// Two-language string table for the plugin UI (settings view and the manual selection
+    /// window). The selected language is stored per plugin in PluginSettings.UiLanguage.
     /// </summary>
     public static class L
     {
         private static string _ui = "zh";
+        private static readonly object Sync = new object();
 
         /// <summary>"zh" or "en". Anything else falls back to Chinese.</summary>
         public static string Ui
         {
-            get { return _ui; }
-            set { _ui = IsEnglish(value) ? "en" : "zh"; }
+            get { lock (Sync) { return _ui; } }
+            set { lock (Sync) { _ui = IsEnglish(value) ? "en" : "zh"; } }
         }
 
         public static bool English
         {
-            get { return _ui == "en"; }
+            get { lock (Sync) { return _ui == "en"; } }
         }
 
         public static bool IsEnglish(string value)
@@ -31,7 +31,7 @@ namespace GalgameMetadata.Shared
         /// <summary>Returns the English text when the UI language is English, otherwise the Chinese one.</summary>
         public static string T(string zh, string en)
         {
-            return _ui == "en" ? en : zh;
+            return English ? en : zh;
         }
     }
 }

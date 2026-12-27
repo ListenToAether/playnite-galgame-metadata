@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -7,11 +7,15 @@ namespace GalgameMetadata.Shared
 {
     /// <summary>
     /// Minimal dependency-free JSON reader. Parses into a tree of JsonValue nodes.
-    /// Kept deliberately small: the Playnite plugins must not require any third party DLL.
+    /// Strict grammar with bounded nesting depth so malformed or deeply nested payloads
+    /// can never cause an unrecoverable StackOverflowException in the host process.
     /// </summary>
     public sealed class JsonValue
     {
         public enum JsonKind { Null, Bool, Number, String, Array, Object }
+
+        /// <summary>Maximum container nesting depth accepted by the parser.</summary>
+        public const int MaxDepth = 128;
 
         public JsonKind NodeType { get; private set; }
         public bool BoolValue { get; private set; }
@@ -110,7 +114,9 @@ namespace GalgameMetadata.Shared
                 if (NodeType == JsonKind.String)
                 {
                     double d;
-                    if (double.TryParse(StringValue, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return d;
+                    if (double.TryParse(StringValue, NumberStyles.Float, CultureInfo.InvariantCulture, out d) &&
+                        !double.IsNaN(d) && !double.IsInfinity(d))
+                        return d;
                 }
                 return null;
             }
@@ -121,7 +127,8 @@ namespace GalgameMetadata.Shared
             get
             {
                 var d = AsNumber;
-                if (!d.HasValue) return null;
+                if (!d.HasValue || double.IsNaN(d.Value) || double.IsInfinity(d.Value)) return null;
+                if (d.Value > int.MaxValue || d.Value < int.MinValue) return null;
                 return (int)Math.Round(d.Value);
             }
         }
@@ -144,11 +151,17 @@ namespace GalgameMetadata.Shared
 
         public static JsonValue Parse(string text)
         {
-            if (text == null) return Null;
+            if (string.IsNullOrWhiteSpace(text))
+                throw new FormatException("JSON text is empty.");
             int pos = 0;
-            // Skip UTF-8 BOM and whitespace.
-            if (text.Length > 0 && text[0] == '\uFEFF') pos = 1;
-            var value = ParseValue(text, ref pos);
+            if (text[0] == '\uFEFF') pos = 1;
+            SkipWhitespace(text, ref pos);
+            if (pos >= text.Length)
+                throw new FormatException("JSON text contains no value.");
+            var value = ParseValue(text, ref pos, 0);
+            SkipWhitespace(text, ref pos);
+            if (pos < text.Length)
+                throw new FormatException("Unexpected trailing characters after JSON value at position " + pos + ".");
             return value ?? Null;
         }
 
@@ -157,24 +170,27 @@ namespace GalgameMetadata.Shared
             try
             {
                 value = Parse(text);
-                return value != null;
+                return true;
             }
-            catch
+            catch (Exception)
             {
                 value = Null;
                 return false;
             }
         }
 
-        private static JsonValue ParseValue(string s, ref int pos)
+        private static JsonValue ParseValue(string s, ref int pos, int depth)
         {
+            if (depth > MaxDepth)
+                throw new FormatException("JSON nesting depth exceeds the limit of " + MaxDepth + ".");
             SkipWhitespace(s, ref pos);
-            if (pos >= s.Length) return Null;
+            if (pos >= s.Length)
+                throw new FormatException("Unexpected end of JSON input.");
             char c = s[pos];
             switch (c)
             {
-                case '{': return ParseObject(s, ref pos);
-                case '[': return ParseArray(s, ref pos);
+                case '{': return ParseObject(s, ref pos, depth);
+                case '[': return ParseArray(s, ref pos, depth);
                 case '"': return String(ParseString(s, ref pos));
                 case 't':
                     Expect(s, ref pos, "true");
@@ -186,44 +202,74 @@ namespace GalgameMetadata.Shared
                     Expect(s, ref pos, "null");
                     return Null;
                 default:
-                    return ParseNumber(s, ref pos);
+                    if (c == '-' || (c >= '0' && c <= '9'))
+                        return ParseNumber(s, ref pos);
+                    throw new FormatException("Unexpected character '" + c + "' at position " + pos + ".");
             }
         }
 
-        private static JsonValue ParseObject(string s, ref int pos)
+        private static JsonValue ParseObject(string s, ref int pos, int depth)
         {
             var obj = new JsonValue { NodeType = JsonKind.Object, Object = new Dictionary<string, JsonValue>(StringComparer.OrdinalIgnoreCase) };
             pos++; // {
+            SkipWhitespace(s, ref pos);
+            if (pos < s.Length && s[pos] == '}')
+            {
+                pos++;
+                return obj;
+            }
             while (true)
             {
                 SkipWhitespace(s, ref pos);
-                if (pos >= s.Length) break;
-                if (s[pos] == '}') { pos++; break; }
-                if (s[pos] == ',') { pos++; continue; }
-                if (s[pos] != '"') { pos++; continue; }
-                var key = ParseString(s, ref pos);
+                if (pos >= s.Length || s[pos] != '"')
+                    throw new FormatException("Expected string property name at position " + pos + ".");
+                string key = ParseString(s, ref pos);
                 SkipWhitespace(s, ref pos);
-                if (pos < s.Length && s[pos] == ':') pos++;
-                var val = ParseValue(s, ref pos);
+                if (pos >= s.Length || s[pos] != ':')
+                    throw new FormatException("Expected ':' after property name at position " + pos + ".");
+                pos++;
+                JsonValue val = ParseValue(s, ref pos, depth + 1);
                 obj.Object[key] = val ?? Null;
+                SkipWhitespace(s, ref pos);
+                if (pos >= s.Length)
+                    throw new FormatException("Unterminated JSON object.");
+                if (s[pos] == '}')
+                {
+                    pos++;
+                    return obj;
+                }
+                if (s[pos] != ',')
+                    throw new FormatException("Expected ',' or '}' in object at position " + pos + ".");
+                pos++;
             }
-            return obj;
         }
 
-        private static JsonValue ParseArray(string s, ref int pos)
+        private static JsonValue ParseArray(string s, ref int pos, int depth)
         {
             var arr = new JsonValue { NodeType = JsonKind.Array, Array = new List<JsonValue>() };
             pos++; // [
+            SkipWhitespace(s, ref pos);
+            if (pos < s.Length && s[pos] == ']')
+            {
+                pos++;
+                return arr;
+            }
             while (true)
             {
-                SkipWhitespace(s, ref pos);
-                if (pos >= s.Length) break;
-                if (s[pos] == ']') { pos++; break; }
-                if (s[pos] == ',') { pos++; continue; }
-                var val = ParseValue(s, ref pos);
+                JsonValue val = ParseValue(s, ref pos, depth + 1);
                 arr.Array.Add(val ?? Null);
+                SkipWhitespace(s, ref pos);
+                if (pos >= s.Length)
+                    throw new FormatException("Unterminated JSON array.");
+                if (s[pos] == ']')
+                {
+                    pos++;
+                    return arr;
+                }
+                if (s[pos] != ',')
+                    throw new FormatException("Expected ',' or ']' in array at position " + pos + ".");
+                pos++;
             }
-            return arr;
         }
 
         private static string ParseString(string s, ref int pos)
@@ -233,7 +279,9 @@ namespace GalgameMetadata.Shared
             while (pos < s.Length)
             {
                 char c = s[pos++];
-                if (c == '"') break;
+                if (c == '"') return sb.ToString();
+                if (c < 0x20)
+                    throw new FormatException("Unescaped control character in JSON string at position " + (pos - 1) + ".");
                 if (c != '\\') { sb.Append(c); continue; }
                 if (pos >= s.Length) break;
                 char e = s[pos++];
@@ -248,37 +296,73 @@ namespace GalgameMetadata.Shared
                     case 'r': sb.Append('\r'); break;
                     case 't': sb.Append('\t'); break;
                     case 'u':
-                        if (pos + 3 < s.Length)
-                        {
-                            int code;
-                            if (int.TryParse(s.Substring(pos, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
-                            {
-                                sb.Append((char)code);
-                                pos += 4;
-                            }
-                        }
+                        if (pos + 4 > s.Length)
+                            throw new FormatException("Incomplete \\u escape in JSON string.");
+                        int code;
+                        if (!int.TryParse(s.Substring(pos, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            throw new FormatException("Invalid hex digits in \\u escape at position " + pos + ".");
+                        sb.Append((char)code);
+                        pos += 4;
                         break;
-                    default: sb.Append(e); break;
+                    default:
+                        throw new FormatException("Invalid escape character '\\" + e + "' in JSON string.");
                 }
             }
-            return sb.ToString();
+            throw new FormatException("Unterminated JSON string.");
         }
 
         private static JsonValue ParseNumber(string s, ref int pos)
         {
             int start = pos;
-            while (pos < s.Length && "+-0123456789.eE".IndexOf(s[pos]) >= 0) pos++;
-            if (pos == start) { pos++; return Null; } // unexpected char, skip it
+            if (pos < s.Length && s[pos] == '-') pos++;
+
+            if (pos >= s.Length) throw new FormatException("Invalid number at end of input.");
+            if (s[pos] == '0')
+            {
+                pos++;
+                if (pos < s.Length && s[pos] >= '0' && s[pos] <= '9')
+                    throw new FormatException("Leading zeros are not allowed in JSON numbers.");
+            }
+            else if (s[pos] >= '1' && s[pos] <= '9')
+            {
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+            }
+            else
+            {
+                throw new FormatException("Invalid number at position " + start + ".");
+            }
+
+            if (pos < s.Length && s[pos] == '.')
+            {
+                pos++;
+                int fracStart = pos;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                if (pos == fracStart) throw new FormatException("Expected digits after decimal point.");
+            }
+
+            if (pos < s.Length && (s[pos] == 'e' || s[pos] == 'E'))
+            {
+                pos++;
+                if (pos < s.Length && (s[pos] == '+' || s[pos] == '-')) pos++;
+                int expStart = pos;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                if (pos == expStart) throw new FormatException("Expected digits in exponent.");
+            }
+
             double d;
-            if (double.TryParse(s.Substring(start, pos - start), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
-                return new JsonValue { NodeType = JsonKind.Number, NumberValue = d };
-            return Null;
+            if (!double.TryParse(s.Substring(start, pos - start), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ||
+                double.IsNaN(d) || double.IsInfinity(d))
+                throw new FormatException("Number out of range or not parseable at position " + start + ".");
+
+            return new JsonValue { NodeType = JsonKind.Number, NumberValue = d };
         }
 
         private static void Expect(string s, ref int pos, string literal)
         {
-            if (pos + literal.Length <= s.Length && string.CompareOrdinal(s, pos, literal, 0, literal.Length) == 0) pos += literal.Length;
-            else pos++;
+            if (pos + literal.Length <= s.Length && string.CompareOrdinal(s, pos, literal, 0, literal.Length) == 0)
+                pos += literal.Length;
+            else
+                throw new FormatException("Invalid literal at position " + pos + ", expected '" + literal + "'.");
         }
 
         private static void SkipWhitespace(string s, ref int pos)
@@ -308,9 +392,14 @@ namespace GalgameMetadata.Shared
             foreach (var part in path.Split('.'))
             {
                 if (part.Length == 0) continue;
+                if (node == null) return JsonValue.Null;
                 int idx;
-                if (int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx)) node = node[idx];
-                else node = node[part];
+                // Only treat numeric path segments as array indices when the current node IS an array;
+                // objects with numeric string keys (e.g. "2024") must be looked up by key.
+                if (node.NodeType == JsonValue.JsonKind.Array && int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
+                    node = node[idx];
+                else
+                    node = node[part];
                 if (node == null) return JsonValue.Null;
             }
             return node;

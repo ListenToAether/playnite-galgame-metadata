@@ -1,9 +1,21 @@
 # Build output
 dist/
+releases/
+
+# Local build tools and caches
+.tools/
 
 # Local test harnesses (built from src)
 tools/harness/
 tools/probe/
+tools/ui/
+
+# Backups
+backups/
+
+# Local environment / secrets
+.env
+.env.*
 
 # Visual Studio / Rider
 .vs/

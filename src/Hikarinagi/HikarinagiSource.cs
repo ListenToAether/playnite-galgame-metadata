@@ -37,14 +37,18 @@ namespace GalgameMetadata.Hikarinagi
             return false;
         }
 
+        private static string NotFoundMessage()
+        {
+            return L.T("Hikarinagi 上不存在该条目。", "Hikarinagi game not found.");
+        }
+
         public string Name { get { return "Hikarinagi"; } }
         public string SiteKey { get { return "Hikarinagi"; } }
         public string HomeUrl { get { return "https://www.hikarinagi.org/"; } }
 
         public bool TryParseId(string url, out string id)
         {
-            id = UrlUtil.Match(url, @"hikarinagi\.org/galgames/(\d+)");
-            return id != null;
+            return UrlUtil.TryMatchSiteUrl(url, new[] { "hikarinagi.org" }, @"^/galgames/(\d+)(?:/|$)", out id);
         }
 
         public string PageUrl(string id)
@@ -68,36 +72,63 @@ namespace GalgameMetadata.Hikarinagi
             return ImageBase + relative.TrimStart('/');
         }
 
+        private static bool IsNotFoundBody(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return false;
+            JsonValue json;
+            if (!JsonValue.TryParse(body, out json) || json == null || !json.IsObject) return false;
+            var code = J.Str(json, "error.code");
+            return string.Equals(code, "COMMON_NOT_FOUND", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static JsonValue Unwrap(string body, string what)
         {
             JsonValue json;
             if (!JsonValue.TryParse(body, out json) || json == null || !json.IsObject)
-                throw new ScrapeException("Hikarinagi returned an unreadable " + what + " payload.");
+                throw new ScrapeException("Hikarinagi returned an unreadable " + what + " payload.", ScrapeErrorKind.ParseError);
 
             if (J.Bool(json, "success") == false)
             {
                 var code = J.Str(json, "error.code");
                 var message = J.Str(json, "error.message");
-                if (string.Equals(code, "COMMON_NOT_FOUND", StringComparison.OrdinalIgnoreCase)) return null;
-                throw new ScrapeException(string.Format("Hikarinagi API error {0}: {1}", code, message));
+                if (string.Equals(code, "COMMON_NOT_FOUND", StringComparison.OrdinalIgnoreCase))
+                    throw new ScrapeException(NotFoundMessage(), ScrapeErrorKind.NotFound);
+                throw new ScrapeException(string.Format("Hikarinagi API error {0}: {1}", code, message), ScrapeErrorKind.BadData);
             }
             return J.Get(json, "data");
         }
 
+        private static async Task<JsonValue> GetDataAsync(string url, string what, CancellationToken cancel)
+        {
+            var response = await Http.GetAsync(url, Headers(), MinIntervalMs, cancel).ConfigureAwait(false);
+            if (!response.IsSuccess)
+            {
+                if (response.StatusCode == 404 || IsNotFoundBody(response.Body))
+                    throw new ScrapeException(NotFoundMessage(), ScrapeErrorKind.NotFound, response.StatusCode);
+                throw Http.BuildHttpException(url, response.StatusCode, response.Body, response.RetryAfter);
+            }
+            return Unwrap(response.Body, what);
+        }
+
         public async Task<List<SearchHit>> SearchAsync(string query, int limit, FetchOptions options, CancellationToken cancel)
         {
-            var url = ApiBase + "/search?q=" + Uri.EscapeDataString(query) +
-                      "&types=galgame&page=1&page_size=" + Math.Max(1, Math.Min(limit, 30));
-            var body = await Http.GetStringAsync(url, Headers(), MinIntervalMs, cancel).ConfigureAwait(false);
-            var data = Unwrap(body, "search");
-
             var hits = new List<SearchHit>();
-            if (data == null) return hits;
+            if (string.IsNullOrWhiteSpace(query)) return hits;
 
+            var url = ApiBase + "/search?q=" + Uri.EscapeDataString(query.Trim()) +
+                      "&types=galgame&page=1&page_size=" + Math.Max(1, Math.Min(limit, 30));
+            var data = await GetDataAsync(url, "search", cancel).ConfigureAwait(false);
+
+            if (data == null || data.IsNull) return hits;
+
+            bool includeNsfw = options == null || options.IncludeNsfw;
             foreach (var item in J.Arr(data, "items"))
             {
                 var type = J.Str(item, "type");
                 if (!string.IsNullOrEmpty(type) && !string.Equals(type, "galgame", StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Search items carry cover.nsfw; filter NSFW covers out of candidate lists when disabled.
+                if (!includeNsfw && J.Bool(item, "cover.nsfw") == true) continue;
 
                 var id = J.Str(item, "id");
                 if (string.IsNullOrEmpty(id)) continue;
@@ -124,8 +155,10 @@ namespace GalgameMetadata.Hikarinagi
         private async Task<JsonValue> GetDetailAsync(string id, CancellationToken cancel)
         {
             var url = ApiBase + "/galgames/" + Uri.EscapeDataString(id);
-            var body = await Http.GetStringAsync(url, Headers(), MinIntervalMs, cancel).ConfigureAwait(false);
-            return Unwrap(body, "game");
+            var data = await GetDataAsync(url, "game", cancel).ConfigureAwait(false);
+            if (data == null || data.IsNull)
+                throw new ScrapeException(NotFoundMessage(), ScrapeErrorKind.NotFound);
+            return data;
         }
 
         private async Task<List<JsonValue>> GetCollectionAsync(string id, string child, CancellationToken cancel)
@@ -133,27 +166,32 @@ namespace GalgameMetadata.Hikarinagi
             var url = ApiBase + "/galgames/" + Uri.EscapeDataString(id) + "/" + child;
             try
             {
-                var body = await Http.GetStringAsync(url, Headers(), MinIntervalMs, cancel).ConfigureAwait(false);
-                var data = Unwrap(body, child);
-                return data == null ? new List<JsonValue>() : J.Arr(data, "").ToList();
+                var data = await GetDataAsync(url, child, cancel).ConfigureAwait(false);
+                // Only an explicit "missing/empty" result may produce an empty list.
+                if (data == null || data.IsNull) return new List<JsonValue>();
+                return J.Arr(data, "").ToList();
             }
-            catch (ScrapeException)
+            catch (ScrapeException ex)
             {
-                return new List<JsonValue>();
+                // 404 / COMMON_NOT_FOUND -> empty list. Rate limits, 5xx, network and parse errors must
+                // propagate so we never overwrite existing developers/tags with silently empty data.
+                if (ex.Kind == ScrapeErrorKind.NotFound) return new List<JsonValue>();
+                throw;
             }
         }
 
         public async Task<ScrapedGame> GetAsync(SearchHit hit, FetchOptions options, CancellationToken cancel)
         {
             if (hit == null || string.IsNullOrEmpty(hit.Id)) throw new ScrapeException("Hikarinagi: no game id to load.");
+            if (options == null) options = new FetchOptions();
 
             var detail = await GetDetailAsync(hit.Id, cancel).ConfigureAwait(false);
-            if (detail == null) throw new ScrapeException("Hikarinagi has no game with id " + hit.Id + ".");
+            if (detail == null || detail.IsNull)
+                throw new ScrapeException(NotFoundMessage(), ScrapeErrorKind.NotFound);
 
             var producersTask = GetCollectionAsync(hit.Id, "producers", cancel);
             var tagsTask = GetCollectionAsync(hit.Id, "tags", cancel);
-            var staffTask = GetCollectionAsync(hit.Id, "staff", cancel);
-            await Task.WhenAll(producersTask, tagsTask, staffTask).ConfigureAwait(false);
+            await Task.WhenAll(producersTask, tagsTask).ConfigureAwait(false);
 
             var id = J.Str(detail, "id") ?? hit.Id;
             var original = J.Str(detail, "origin_title");
@@ -171,11 +209,8 @@ namespace GalgameMetadata.Hikarinagi
                     ? Text.FirstNonEmpty(translated, original, english, hit.Title)
                     : Text.FirstNonEmpty(original, translated, english, hit.Title),
                 Description = PickIntro(detail, options),
-                CoverUrl = BestCover(detail, options),
-                BannerUrl = J.Str(J.Arr(detail, "images").FirstOrDefault(), "src")
+                CoverUrl = BestCover(detail, options)
             };
-
-            if (!string.IsNullOrEmpty(game.BannerUrl)) game.BannerUrl = ImageUrl(game.BannerUrl);
 
             int? year, month, day;
             Text.ParseDate(J.Str(detail, "release_date"), out year, out month, out day);
@@ -198,6 +233,8 @@ namespace GalgameMetadata.Hikarinagi
             foreach (var entry in tagsTask.Result)
             {
                 if (options.MaxTags > 0 && tags >= options.MaxTags) break;
+                // Skip spoiler tags so scraping never leaks plot twists into Playnite tags.
+                if (J.Bool(entry, "tag.spoiler") == true) continue;
                 var name = J.Str(entry, "tag.name");
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 name = name.Trim();
@@ -212,13 +249,24 @@ namespace GalgameMetadata.Hikarinagi
                 if (string.IsNullOrEmpty(url)) continue;
                 if (J.Bool(image, "nsfw") == true && !options.IncludeNsfw) continue;
                 if (!game.Screenshots.Contains(url)) game.Screenshots.Add(url);
+                if (game.BannerUrl == null) game.BannerUrl = url;
             }
 
             // The detail "nsfw" flag is often false even for R18 works, so also look at the
             // cover assets and the tags before deciding whether to mark the game as adult.
             var isAdult = J.Bool(detail, "nsfw") == true || HasAdultMarker(detail, tagsTask.Result);
+            if (isAdult && !options.IncludeNsfw)
+            {
+                throw new ScrapeException(
+                    L.T("Hikarinagi 该条目为成人向内容，且插件设置中未开启包含成人作品，已跳过以防误写入。",
+                        "This Hikarinagi entry is adult-only (NSFW), and \"Include NSFW\" is disabled in the plugin settings. Skipped to avoid writing adult content."),
+                    ScrapeErrorKind.BadData);
+            }
+
             game.Nsfw = isAdult;
-            if (isAdult) game.AgeRating = "18+";
+            var ageRating = J.Str(detail, "age_rating");
+            if (isAdult || (!string.IsNullOrEmpty(ageRating) && ageRating.IndexOf("18", StringComparison.Ordinal) >= 0))
+                game.AgeRating = "18+";
 
             var advType = J.Str(detail, "adv_type");
             if (!string.IsNullOrEmpty(advType) && !string.Equals(advType, "ADV", StringComparison.OrdinalIgnoreCase))
@@ -250,6 +298,7 @@ namespace GalgameMetadata.Hikarinagi
 
         private static string BestCover(JsonValue detail, FetchOptions options)
         {
+            bool includeNsfw = options == null || options.IncludeNsfw;
             string fallback = null;
             foreach (var cover in J.Arr(detail, "covers"))
             {
@@ -257,12 +306,13 @@ namespace GalgameMetadata.Hikarinagi
                 if (string.IsNullOrEmpty(url)) continue;
                 if (J.Bool(cover, "media.nsfw") == true)
                 {
-                    if (fallback == null) fallback = url;
+                    if (includeNsfw && fallback == null) fallback = url;
                     continue;
                 }
                 return url;
             }
-            return fallback;
+            // Never hand an NSFW fallback cover to users who turned NSFW off.
+            return includeNsfw ? fallback : null;
         }
 
         private static void AddProducers(ScrapedGame game, List<JsonValue> producers)
@@ -289,9 +339,9 @@ namespace GalgameMetadata.Hikarinagi
             const int MaxLinks = 12;
             game.AddLink("Hikarinagi", game.SiteUrl, MaxLinks);
 
-            var vndb = J.Str(detail, "vndb_id");
-            if (!string.IsNullOrEmpty(vndb) && vndb != "0")
-                game.AddLink("VNDB", "https://vndb.org/" + vndb.TrimStart('v', 'V'), MaxLinks);
+            var vndb = (J.Str(detail, "vndb_id") ?? string.Empty).Trim();
+            if (vndb.Length > 0 && vndb != "0")
+                game.AddLink("VNDB", "https://vndb.org/v" + vndb.TrimStart('v', 'V'), MaxLinks);
 
             var bangumi = J.Str(detail, "bangumi_game_id");
             if (!string.IsNullOrEmpty(bangumi) && bangumi != "0")
