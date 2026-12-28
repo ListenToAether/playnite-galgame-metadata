@@ -12,7 +12,7 @@ v1.1 是 v1.0 之后的安全与工程加固版本，聚焦网络安全边界校
 
 - **`upload-repo.ps1` 不再误删 `releases/`**：`releases/` 由“忽略并判删”改为“忽略但永不删除”，远端 GitHub Release 历史产物不再被源码同步扫掉。
 - **`make-release.ps1` 改为先传后删且幂等**：新 `.pext` 先以唯一临时名上传，全部 5 个成功后才删除旧同名附件并改名为正式名；重跑会先清理上次残留的临时附件，任何一步失败都不会让 Release 处于“旧附件已删、新附件缺失”的状态。
-- **`install-and-restart.cmd` 去除内嵌 PowerShell**：关闭/启动 Playnite 的逻辑抽到独立的 `close-playnite.ps1` 与 `start-playnite.ps1`，`.cmd` 仅调用脚本文件，消除 cmd.exe 对多行 `-Command` 的转义失败。
+- **`install-and-restart.cmd` 去除内嵌 PowerShell**：关闭/启动 Playnite 的逻辑抽到独立的 `close-playnite.ps1` 与 `start-playnite.ps1`，`.cmd` 仅调用脚本文件，消除 cmd.exe 对多行 `-Command` 的转义失败；若 Playnite 开启了「关闭时最小化到托盘」，请先手动从托盘退出再运行安装脚本。
 
 ## 代码修正
 
