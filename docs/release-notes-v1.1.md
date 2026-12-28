@@ -18,7 +18,7 @@ v1.1 是 v1.0 之后的安全与工程加固版本，聚焦网络安全边界校
 
 - **选择窗口资源释放**：`Closed` 中补 `_externalCancelReg.Dispose()`，避免长生命周期取消令牌持有已关闭窗口。
 - **缩略图回调防护**：后台图片任务完成时用 `target.IsDescendantOf(this)` 判定，跳过已从视觉树移除的旧缩略图元素。
-- **TouchGAL 域名统一**：主站域名统一为 `touchgal.pro`（开发者 API 域名 `developer.touchgal.com` 保持不变）。
+- **TouchGAL 域名统一**：主站 `HomeUrl` 与详情页 `PageUrl`（写入游戏“链接”的地址）统一为 `https://www.touchgal.pro/`（旧域名 `touchgal.com`/`touchgal.ink` 官方已 301 跳转至 `touchgal.pro`）；开发者 API 域名 `developer.touchgal.com` 保持不变。
 
 ## 验证
 

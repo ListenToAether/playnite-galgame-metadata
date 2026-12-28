@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,7 +7,7 @@ using GalgameMetadata.Shared;
 namespace GalgameMetadata.Touchgal
 {
     /// <summary>
-    /// TouchGAL (https://www.touchgal.com) protects its website with a Cloudflare challenge, so the
+    /// TouchGAL (https://www.touchgal.pro) protects its website with a Cloudflare challenge, so the
     /// plugin talks to the official developer API instead: https://developer.touchgal.com/api/v1.
     /// That API requires a personal bearer token which the user creates on the developer site.
     /// Envelope: { success, data, error: { code, message } }.
@@ -59,7 +59,7 @@ namespace GalgameMetadata.Touchgal
 
         public string PageUrl(string id)
         {
-            return "https://www.touchgal.ink/" + Uri.EscapeDataString(id);
+            return "https://www.touchgal.pro/" + Uri.EscapeDataString(id);
         }
 
         private string EffectiveToken(FetchOptions options)
