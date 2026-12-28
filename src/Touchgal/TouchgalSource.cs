@@ -20,7 +20,10 @@ namespace GalgameMetadata.Touchgal
 
         public string Name { get { return "TouchGAL"; } }
         public string SiteKey { get { return "Touchgal"; } }
-        public string HomeUrl { get { return "https://www.touchgal.com/"; } }
+        public string HomeUrl { get { return "https://www.touchgal.pro/"; } }
+
+        private static readonly string[] ImageHostsList = { "cloud.touchgaloss.com" };
+        public IEnumerable<string> ImageHosts { get { return ImageHostsList; } }
 
         /// <summary>Personal API token fallback (kept for harness/direct assignment; FetchOptions.ApiToken wins).</summary>
         public string ApiToken { get; set; }

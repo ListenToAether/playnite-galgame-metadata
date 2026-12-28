@@ -15,7 +15,7 @@ param(
     [string]$PlayniteSdk,
     [string]$CscPath,
     [string]$OutputRoot,
-    [string]$Version = '1.0'
+    [string]$Version = '1.1'
 )
 
 $ErrorActionPreference = 'Stop'

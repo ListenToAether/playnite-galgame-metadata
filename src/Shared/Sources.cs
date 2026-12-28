@@ -1,6 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -47,6 +49,9 @@ namespace GalgameMetadata.Shared
         string Name { get; }
         string SiteKey { get; }
         string HomeUrl { get; }
+
+        /// <summary>Known image CDN hosts (subdomain-inclusive) used to gate image downloads and block SSRF.</summary>
+        IEnumerable<string> ImageHosts { get; }
 
         bool TryParseId(string url, out string id);
         string PageUrl(string id);
@@ -490,6 +495,80 @@ namespace GalgameMetadata.Shared
             if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)) return false;
             return string.Equals(u.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(u.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns true when the host is a literal loopback, private, link-local, CGNAT, multicast or
+        /// reserved address that must never be fetched by an automated downloader (SSRF guard).
+        /// </summary>
+        public static bool IsUnsafeDownloadHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            IPAddress ip;
+            if (!IPAddress.TryParse(host.Trim(), out ip)) return false; // non-literal hostnames are gated by ImageHosts allowlist
+
+            if (IPAddress.IsLoopback(ip)) return true;
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                var b = ip.GetAddressBytes();
+                int a = b[0], c = b[1], d = b[2];
+                if (a == 0) return true;                                  // 0.0.0.0/8
+                if (a == 10) return true;                                 // 10.0.0.0/8
+                if (a == 100 && c >= 64 && c <= 127) return true;         // 100.64.0.0/10 CGNAT
+                if (a == 127) return true;                                // 127.0.0.0/8
+                if (a == 169 && c == 254) return true;                    // 169.254.0.0/16 link-local
+                if (a == 172 && c >= 16 && c <= 31) return true;          // 172.16.0.0/12
+                if (a == 192 && c == 0 && d == 0) return true;            // 192.0.0.0/24
+                if (a == 192 && c == 168) return true;                    // 192.168.0.0/16
+                if (a == 198 && (c == 18 || c == 19)) return true;        // 198.18.0.0/15 benchmark
+                if (a >= 224) return true;                                // multicast 224/4 + reserved 240/4
+                return false;
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal) return true;                      // fe80::/10
+                if (ip.IsIPv6SiteLocal) return true;                      // fec0::/10
+                var b6 = ip.GetAddressBytes();
+                if ((b6[0] & 0xfe) == 0xfc) return true;                  // fc00::/7 unique-local
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// True when a URL is safe to download programmatically: http/https scheme and a host that is
+        /// not a literal loopback/private/link-local/reserved address. Hostnames still need a further
+        /// per-source ImageHosts allowlist check (see IsHostAllowed).
+        /// </summary>
+        public static bool IsSafeDownloadUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            Uri u;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)) return false;
+            if (!string.Equals(u.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(u.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+            return !IsUnsafeDownloadHost(u.Host);
+        }
+
+        /// <summary>
+        /// True when the URL host equals an allowed host or one of its subdomains.
+        /// </summary>
+        public static bool IsHostAllowed(string url, IEnumerable<string> allowedHosts)
+        {
+            if (string.IsNullOrWhiteSpace(url) || allowedHosts == null) return false;
+            Uri u;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)) return false;
+            string host = u.Host.ToLowerInvariant();
+            foreach (var allowed in allowedHosts)
+            {
+                if (string.IsNullOrWhiteSpace(allowed)) continue;
+                string a = allowed.Trim().ToLowerInvariant();
+                if (host == a || host.EndsWith("." + a, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         public static string Absolute(string baseUrl, string path)

@@ -1,8 +1,8 @@
-﻿﻿<p align="center"><b>简体中文</b> | <a href="./README.en.md">English</a></p>
+﻿<p align="center"><b>简体中文</b> | <a href="./README.en.md">English</a></p>
 
 # Galgame 资料数据来源插件（Playnite Metadata Provider ×5）
 
-
+<p align="center"><a href="https://github.com/ListenToAether/playnite-galgame-metadata/releases/latest"><b>⬇ 点击前往最新下载页（.pext 安装包，下载后直接拖入 Playnite 安装）</b></a></p>
 
 为 Playnite 新增 5 个「资料数据来源」插件，分别从下列目前 **没有 Playnite 插件** 的站点抓取元数据：
 
@@ -15,7 +15,7 @@
 | TouchGAL Metadata Provider | https://www.touchgal.ink/ | `TouchgalMetadata_af145bc3-1883-4933-a1d7-d5124de2cccd` | 同名文件夹 | `TouchgalMetadata.dll` |
 
 - 目标框架：.NET Framework 4.6.2（与 Playnite 10.51 一致），不依赖任何第三方 DLL，5 个插件各自独立、可单独启用/停用。
-- 当前版本 **v1.0**。目标 SDK 为 Playnite 6.15.0（Playnite 10.x 兼容）。v1.0 是首个正式版，也是稳定性、匹配准确性与安全修复专版：修复了标题相似度误匹配、链接 ID 劫持、平台映射丢失/错标、VNDB 死链、R18 开关失效、限流重试风暴、超时静默失败、设置取消不生效和选择窗口内存暴涨等问题。四个免 Token 站点已做真实线上全链路验证，TouchGAL 需自备 API Token 且当前网络可访问其开发者 API 域名。详细变更见 [docs/release-notes-v1.0.md](docs/release-notes-v1.0.md)。图标取自各站点自己的网站图标；设置界面与「手动选择」窗口为暗色主题，**支持中文 / English 切换**。
+- 当前版本 **v1.1**。目标 SDK 为 Playnite 6.15.0（Playnite 10.x 兼容）。v1.1 是在 v1.0 正式版基础上的安全与工程加固版：修复图片下载 SSRF 边界校验、发布脚本令牌明文参数与 `releases/` 误删风险、安装脚本转义失败等问题；v1.0 已修复标题相似度误匹配、链接 ID 劫持、平台映射丢失/错标、VNDB 死链、R18 开关失效、限流重试风暴、超时静默失败、设置取消不生效和选择窗口内存暴涨等问题。四个免 Token 站点已做真实线上全链路验证，TouchGAL 需自备 API Token 且当前网络可访问其开发者 API 域名。详细变更见 [docs/release-notes-v1.1.md](docs/release-notes-v1.1.md)。图标取自各站点自己的网站图标；设置界面与「手动选择」窗口为暗色主题，**支持中文 / English 切换**。
 
 ## 安装
 
@@ -102,6 +102,7 @@ TouchGAL 的网页/网页 API 受 Cloudflare 挑战保护，普通 HTTP 请求�
 
 1. 浏览器打开 <https://developer.touchgal.com>，注册/登录后创建 Token。
 2. 在 Playnite：**设置 → 扩展 → TouchGAL Metadata Provider → 设置**，把 Token 粘贴到「TouchGAL API 令牌」输入框（掩码显示），点「确定/保存」后才会写入本地；点「取消」不会改动原令牌。
+3. 令牌以明文保存在本机 Playnite 的插件配置目录（`ExtensionsData\af145bc3-…\config.json`）中，请勿分享该文件或整机配置；令牌仅随刮削请求发往 `developer.touchgal.com`，不会写入日志、游戏数据或上传到其他服务。
 
 没有 Token 时，该来源会提示这段说明而不会静默失败；其他 4 个来源完全不需要账号。注意：`developer.touchgal.com` 位于 Cloudflare，部分网络环境直连可能出现连接被重置；插件会自动使用 Windows 系统代理，遇到网络失败时会弹出检查网络/开启系统代理的诊断提示。
 
@@ -188,7 +189,7 @@ TouchGAL 的网页/网页 API 受 Cloudflare 挑战保护，普通 HTTP 请求�
 | [Kungal 鲲 Galgame](https://www.kungal.com/) | Galgame 社区与资料库 |
 | [Hikarinagi](https://www.hikarinagi.org/) | 你和同好的 ACGN 社区 |
 | [Shionlib 书音的图书馆](https://shionlib.com/) | Galgame 资料归档站 |
-| [TouchGAL](https://www.touchgal.com/) | 一站式 Galgame 文化社区，提供官方 developer API |
+| [TouchGAL](https://www.touchgal.pro/) | 一站式 Galgame 文化社区，提供官方 developer API |
 
 Kungal 来源的结构化数据实际由 [NextMoe Catalog API](https://api.nextmoe.dev/) 提供，同样感谢其开放的公共接口；各站点数据中的交叉引用也一并致谢：
 

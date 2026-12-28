@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -28,6 +28,9 @@ namespace GalgameMetadata.Ymgal
         public string Name { get { return "Ymgal"; } }
         public string SiteKey { get { return "Ymgal"; } }
         public string HomeUrl { get { return BaseUrl + "/"; } }
+
+        private static readonly string[] ImageHostsList = { "cdn.ymgal.games" };
+        public IEnumerable<string> ImageHosts { get { return ImageHostsList; } }
 
         public bool TryParseId(string url, out string id)
         {

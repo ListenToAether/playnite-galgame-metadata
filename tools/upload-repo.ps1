@@ -12,7 +12,6 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Token = $env:GH_TOKEN,
     [string]$Owner = 'ListenToAether',
     [string]$Repo = 'playnite-galgame-metadata',
     [string]$Branch = 'main',
@@ -25,6 +24,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# GitHub token comes from the environment only (never a plaintext command-line parameter);
+# when a write operation is needed and GH_TOKEN is unset, it is prompted as a SecureString.
+$Token = $env:GH_TOKEN
 
 if (-not $SourceDir) {
     $SourceDir = Split-Path -Parent $PSScriptRoot
@@ -176,7 +179,9 @@ $remoteBlobs = @{}
 foreach ($entry in ($remoteTree.tree | Where-Object { $_.type -eq 'blob' })) { $remoteBlobs[$entry.path] = $entry.sha }
 
 $changed = @($local.Keys | Where-Object { -not $remoteBlobs.ContainsKey($_) -or $remoteBlobs[$_] -ne $local[$_] } | Sort-Object)
-$removed = @($remoteBlobs.Keys | Where-Object { -not $local.ContainsKey($_) } | Sort-Object)
+# Never delete the releases/ directory from the remote branch: those artifacts are distributed via GitHub
+# Releases and must not be swept away just because the local checkout does not mirror them.
+$removed = @($remoteBlobs.Keys | Where-Object { -not $local.ContainsKey($_) -and $_ -notmatch '^releases/' } | Sort-Object)
 
 Write-Host ("local files: {0}, changed/new: {1}, to delete: {2}" -f $local.Count, $changed.Count, $removed.Count)
 foreach ($path in $changed) { Write-Host "  update $path" }
@@ -231,8 +236,10 @@ if (-not $Yes) {
 }
 
 if (-not $Token) {
-    throw '需要 GitHub Token 才能执行写入操作。请通过 -Token 或环境变量 GH_TOKEN 提供具有仓库写权限的令牌。'
+    $secure = Read-Host -Prompt '需要 GitHub Token 才能写入。请粘贴具有写权限的令牌（输入不显示），或设置环境变量 GH_TOKEN' -AsSecureString
+    $Token = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
 }
+if (-not $Token) { throw '未取得 GitHub Token，已中止。' }
 $headers['Authorization'] = "Bearer $Token"
 
 # ---------------------------------------------------------------------------

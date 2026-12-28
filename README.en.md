@@ -1,4 +1,4 @@
-﻿﻿<p align="center"><a href="./README.md">简体中文</a> | <b>English</b></p>
+﻿<p align="center"><a href="./README.md">简体中文</a> | <b>English</b></p>
 
 # Galgame metadata providers for Playnite (5 plugins)
 
@@ -15,7 +15,7 @@ Five Playnite **metadata provider** plugins that pull data from sites which curr
 | TouchGAL Metadata Provider | https://www.touchgal.ink/ | `TouchgalMetadata_af145bc3-1883-4933-a1d7-d5124de2cccd` | same name | `TouchgalMetadata.dll` |
 
 - Target framework: .NET Framework 4.6.2 (same as Playnite 10.51). No third-party DLLs; each plugin is standalone and can be enabled or disabled on its own.
-- Current version **v1.0** (target SDK Playnite 6.15.0, Playnite 10.x compatible). v1.0 is the first stable 1.x release and a dedicated stability, accuracy and security release fixing fuzzy-match drift, link-ID hijacking, platform mapping loss, broken VNDB links, NSFW toggle bypasses, rate-limit retry storms, silent timeouts, settings Cancel not reverting and picker memory bloat. See [docs/release-notes-v1.0.md](docs/release-notes-v1.0.md) (Chinese) for full details. Tested on Playnite 10.51.0.23209: all five load together without errors, the four sources that need no token scrape fine, TouchGAL needs your own API token. The settings view and the manual selection window are dark-themed and available in **Chinese and English**.
+- Current version **v1.1** (target SDK Playnite 6.15.0, Playnite 10.x compatible). v1.1 is a security and engineering hardening release on top of the v1.0 stable release: it fixes missing image-download SSRF host checks, plaintext-token CLI parameters and the `releases/` wipe risk in the publish scripts, and cmd.exe escaping failures in the installer. v1.0 already fixed fuzzy-match drift, link-ID hijacking, platform mapping loss, broken VNDB links, NSFW toggle bypasses, rate-limit retry storms, silent timeouts, settings Cancel not reverting and picker memory bloat. See [docs/release-notes-v1.1.md](docs/release-notes-v1.1.md) (Chinese) for full details. Tested on Playnite 10.51.0.23209: all five load together without errors, the four sources that need no token scrape fine, TouchGAL needs your own API token. The settings view and the manual selection window are dark-themed and available in **Chinese and English**.
 
 ## Installation
 
@@ -102,6 +102,7 @@ You need your own API token:
 
 1. Open <https://developer.touchgal.com>, sign up/log in and create a token.
 2. In Playnite: **Settings → Extensions → TouchGAL Metadata Provider → Settings**, paste the token into **TouchGAL API token** (masked) and click OK/Save to persist it; Cancel leaves the saved token untouched.
+3. The token is stored in plain text in Playnite's local plugin config folder (`ExtensionsData\af145bc3-…\config.json`); do not share that file or your whole profile. It is only ever sent to `developer.touchgal.com` with scrape requests and never written to logs, game data or other services.
 
 Without a token that source explains what to do instead of failing silently; the other four sources need no account at all. Note: `developer.touchgal.com` is behind Cloudflare and may be unreachable on some networks without a system proxy; the plugin uses the Windows system proxy automatically and shows a network/proxy hint when connection fails.
 
@@ -176,7 +177,7 @@ All metadata comes from the public APIs and public pages of the sites below. **S
 | [Kungal 鲲 Galgame](https://www.kungal.com/) | Galgame community and database |
 | [Hikarinagi](https://www.hikarinagi.org/) | ACGN community |
 | [Shionlib 书音的图书馆](https://shionlib.com/) | Galgame archive |
-| [TouchGAL](https://www.touchgal.com/) | Galgame community with an official developer API |
+| [TouchGAL](https://www.touchgal.pro/) | Galgame community with an official developer API |
 
 The structured data behind the Kungal source actually comes from the [NextMoe Catalog API](https://api.nextmoe.dev/); thanks as well for that open endpoint. Cross references found in the site data belong to:
 

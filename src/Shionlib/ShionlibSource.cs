@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -24,6 +24,9 @@ namespace GalgameMetadata.Shionlib
         public string Name { get { return "Shionlib"; } }
         public string SiteKey { get { return "Shionlib"; } }
         public string HomeUrl { get { return "https://shionlib.com/"; } }
+
+        private static readonly string[] ImageHostsList = { "images.yurari.moe", "imagesp.yurari.moe" };
+        public IEnumerable<string> ImageHosts { get { return ImageHostsList; } }
 
         public bool TryParseId(string url, out string id)
         {

@@ -1,4 +1,4 @@
-# TouchGal (www.touchgal.ink) — HTTP API research for a Playnite metadata plugin
+﻿# TouchGal (www.touchgal.ink) — HTTP API research for a Playnite metadata plugin
 
 Date of testing: 2026-10-25, from a Windows 10 machine in CN (egress IP `183.61.117.225`, Cloudflare `colo=SIN`).
 Tools used: `curl.exe` 8.4.0 (Schannel), PowerShell 5.1, Google Chrome 156 headless/headful, Microsoft Edge 156 headless, CDP over WebSocket, unpacked Chromium extensions.

@@ -10,14 +10,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Token = $env:GH_TOKEN,
     [string]$Owner = 'ListenToAether',
     [string]$Repo = 'playnite-galgame-metadata',
-    [string]$Tag = 'v1.0',
+    [string]$Tag = 'v1.1',
     [string]$Title,
     [string]$NotesFile,
     [string]$SpecFile,
-    [string]$Version = '1.0',
+    [string]$Version = '1.1',
     [string]$DistDir,
     [switch]$SkipPack,
     [switch]$Force
@@ -25,6 +24,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# GitHub token comes from the environment only (never a plaintext command-line parameter);
+# when a write operation is needed and GH_TOKEN is unset, it is prompted as a SecureString.
+$Token = $env:GH_TOKEN
 
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $DistDir) { $DistDir = Join-Path $root 'dist' }
@@ -57,7 +60,11 @@ foreach ($f in $pext) {
     if ($f.Length -le 0) { throw "Package file is empty: $($f.FullName)" }
 }
 
-if ([string]::IsNullOrWhiteSpace($Token)) { throw 'No token: pass -Token or set $env:GH_TOKEN.' }
+if ([string]::IsNullOrWhiteSpace($Token)) {
+    $secure = Read-Host -Prompt 'GitHub Token (or set the GH_TOKEN environment variable):' -AsSecureString
+    $Token = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+}
+if ([string]::IsNullOrWhiteSpace($Token)) { throw 'No token: set $env:GH_TOKEN or enter it when prompted.' }
 
 $encOwner = [Uri]::EscapeDataString($Owner)
 $encRepo  = [Uri]::EscapeDataString($Repo)
@@ -99,11 +106,18 @@ function Remove-Asset([long]$AssetId, [string]$AssetName) {
     Write-Host "  deleted old asset: $AssetName (id $AssetId)" -ForegroundColor DarkYellow
 }
 
-function Upload-Asset([long]$ReleaseId, [string]$Path) {
-    $name = Split-Path $Path -Leaf
+function Upload-Asset([long]$ReleaseId, [string]$Path, [string]$AssetName) {
+    $name = $AssetName
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = Split-Path $Path -Leaf }
     $uri = "https://uploads.github.com/repos/$encOwner/$encRepo/releases/$ReleaseId/assets?name=$([Uri]::EscapeDataString($name))"
     $data = [System.IO.File]::ReadAllBytes($Path)
     return Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -Body $data -ContentType 'application/octet-stream' -TimeoutSec 300
+}
+
+function Rename-Asset([long]$AssetId, [string]$NewName) {
+    $uri = "$api/releases/assets/$AssetId"
+    $body = @{ name = $NewName } | ConvertTo-Json
+    Invoke-RestMethod -Method Patch -Uri $uri -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8' -TimeoutSec 60 | Out-Null
 }
 
 # Reuse an existing release for the tag; only create on HTTP 404.
@@ -130,19 +144,38 @@ catch {
     }
 }
 
+# Idempotency: drop any stale temporary uploads left over from a previous interrupted run.
+$staleTemp = @($release.assets | Where-Object { $_.name -match '\.uploading-[0-9a-f]{8}$' })
+foreach ($stale in $staleTemp) {
+    Remove-Asset -AssetId ([long]$stale.id) -AssetName $stale.name
+}
+
+# Phase 1: upload every new package under a unique temporary name (final names are untouched so a
+# partial failure can never leave a released package missing).
+$tempAssets = @{}
+foreach ($file in $pext) {
+    $tempName = $file.Name + '.uploading-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    Write-Host "staging $($file.Name) as $tempName ($([math]::Round($file.Length / 1KB)) KB) ..." -ForegroundColor Cyan
+    try {
+        $asset = Upload-Asset $release.id $file.FullName $tempName
+    } catch {
+        throw "Failed to stage $($file.Name) to release ${Tag}: $($_.Exception.Message)"
+    }
+    $tempAssets[$file.Name] = [long]$asset.id
+}
+
+# Phase 2: all new assets staged successfully -> delete old final-named assets, then rename temp to final.
 foreach ($file in $pext) {
     $existing = @($release.assets | Where-Object { $_.name -eq $file.Name })
     foreach ($oldAsset in $existing) {
         Remove-Asset -AssetId ([long]$oldAsset.id) -AssetName $oldAsset.name
     }
-
-    Write-Host "uploading $($file.Name) ($([math]::Round($file.Length / 1KB)) KB) ..." -ForegroundColor Cyan
     try {
-        $asset = Upload-Asset $release.id $file.FullName
+        Rename-Asset $tempAssets[$file.Name] $file.Name
     } catch {
-        throw "Failed to upload $($file.Name) to release $Tag after removing old asset(s): $($_.Exception.Message)"
+        throw "Failed to finalize $($file.Name) after staging (temporary asset $($tempAssets[$file.Name]) remains; re-running this script will clean it up): $($_.Exception.Message)"
     }
-    Write-Host "  -> $($asset.browser_download_url)" -ForegroundColor Green
+    Write-Host "  -> https://github.com/$Owner/$Repo/releases/download/$Tag/$($file.Name)" -ForegroundColor Green
 }
 
 Write-Host ''

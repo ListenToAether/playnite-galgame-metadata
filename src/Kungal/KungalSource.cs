@@ -27,6 +27,9 @@ namespace GalgameMetadata.Kungal
         public string SiteKey { get { return "Kungal"; } }
         public string HomeUrl { get { return "https://www.kungal.com/"; } }
 
+        private static readonly string[] ImageHostsList = { "image.kungal.iloveren.link" };
+        public IEnumerable<string> ImageHosts { get { return ImageHostsList; } }
+
         public bool TryParseId(string url, out string id)
         {
             id = null;

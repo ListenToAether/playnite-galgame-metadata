@@ -16,7 +16,7 @@ Description: |-
 Tags: ["Metadata", "Galgame", "Visual Novel", "Chinese", "TouchGAL"]
 Links:
     GitHub: https://github.com/ListenToAether/playnite-galgame-metadata
-    Data source: https://www.touchgal.com/
+    Data source: https://www.touchgal.pro/
 Screenshots:
   - Thumbnail: https://raw.githubusercontent.com/ListenToAether/playnite-galgame-metadata/main/docs/picker-dark-kungal.png
     Image: https://raw.githubusercontent.com/ListenToAether/playnite-galgame-metadata/main/docs/picker-dark-kungal.png

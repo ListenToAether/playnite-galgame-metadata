@@ -1,9 +1,9 @@
 AddonId: HikarinagiMetadata_57db3d17-7ad1-4f98-83b3-bcffb08ef8d2
 Packages:
-  - Version: 1.0
+  - Version: 1.1
     RequiredApiVersion: 6.15.0
     ReleaseDate: 2026-12-27
-    PackageUrl: https://github.com/ListenToAether/playnite-galgame-metadata/releases/download/v1.0/HikarinagiMetadata_57db3d17-7ad1-4f98-83b3-bcffb08ef8d2.pext
+    PackageUrl: https://github.com/ListenToAether/playnite-galgame-metadata/releases/download/v1.1/HikarinagiMetadata_57db3d17-7ad1-4f98-83b3-bcffb08ef8d2.pext
     Changelog:
       - '修复 VNDB 链接缺少 v 导致的 404 死链，严格适配平台码'
       - '修复 R18 封面/横幅过滤遗漏，详情子接口异常时不再静默清空开发商与标签，移除无效请求与剧透标签'

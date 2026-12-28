@@ -1,4 +1,4 @@
-# Shionlib (书音的图书馆) public HTTP API — reverse-engineered spec
+﻿# Shionlib (书音的图书馆) public HTTP API — reverse-engineered spec
 
 Target: a C# .NET Framework 4.6.2 Playnite metadata plugin that searches games by name and
 fetches full game details by id.

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -45,6 +45,9 @@ namespace GalgameMetadata.Hikarinagi
         public string Name { get { return "Hikarinagi"; } }
         public string SiteKey { get { return "Hikarinagi"; } }
         public string HomeUrl { get { return "https://www.hikarinagi.org/"; } }
+
+        private static readonly string[] ImageHostsList = { "images.yurari.moe" };
+        public IEnumerable<string> ImageHosts { get { return ImageHostsList; } }
 
         public bool TryParseId(string url, out string id)
         {

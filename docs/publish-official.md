@@ -1,4 +1,4 @@
-# 发布到 Playnite 官方附加组件库
+﻿# 发布到 Playnite 官方附加组件库
 
 官方库仓库：<https://github.com/JosefNemec/PlayniteAddonDatabase>
 

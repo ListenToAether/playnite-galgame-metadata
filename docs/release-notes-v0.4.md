@@ -1,4 +1,4 @@
-为 Playnite 抓取 Ymgal、Kungal、Hikarinagi、Shionlib、TouchGAL 五个站点的元数据。本次 v0.4 集中修复手动选择窗口与描述渲染的问题。
+﻿为 Playnite 抓取 Ymgal、Kungal、Hikarinagi、Shionlib、TouchGAL 五个站点的元数据。本次 v0.4 集中修复手动选择窗口与描述渲染的问题。
 
 ### 修复
 

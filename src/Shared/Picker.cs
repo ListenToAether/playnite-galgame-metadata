@@ -391,6 +391,7 @@ namespace GalgameMetadata.Playnite
             {
                 _closed = true;
                 try { _windowCts.Cancel(); } catch { }
+                try { _externalCancelReg.Dispose(); } catch { }
                 _imageCache.Clear();
                 try { _windowCts.Dispose(); } catch { }
                 try { _linkedCts.Dispose(); } catch { }
@@ -815,6 +816,10 @@ namespace GalgameMetadata.Playnite
         private void LoadImage(Image target, string url, int decodePixelWidth)
         {
             if (_closed || target == null || string.IsNullOrEmpty(url)) return;
+            // SSRF guard: reject loopback/private/link-local hosts and anything outside the source's image CDN allowlist.
+            if (!UrlUtil.IsSafeDownloadUrl(url)) return;
+            if (!UrlUtil.IsHostAllowed(url, _source.ImageHosts)) return;
+
             var key = decodePixelWidth.ToString() + "|" + url;
             BitmapSource cached;
             lock (_imageCache)
@@ -854,7 +859,9 @@ namespace GalgameMetadata.Playnite
                             if (_imageCache.Count > 120) _imageCache.Clear();
                             _imageCache[key] = bitmap;
                         }
-                        target.Source = bitmap;
+                        // Only attach to the Image if it is still in this window's visual tree; a rebuilt
+                        // candidate list may have discarded the old thumbnail element by now.
+                        if (target.IsDescendantOf(this)) target.Source = bitmap;
                     }));
                 }
                 catch (OperationCanceledException)

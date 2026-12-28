@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -570,7 +570,10 @@ namespace GalgameMetadata.Playnite
         private MetadataFile Image(string url, bool enabled, CancellationToken cancel)
         {
             if (!enabled || string.IsNullOrWhiteSpace(url)) return null;
-            if (!UrlUtil.IsSafeLinkUrl(url)) return null;
+            // SSRF guard: never fetch loopback/private/link-local/reserved hosts, and only fetch from
+            // this source's known image CDN allowlist.
+            if (!UrlUtil.IsSafeDownloadUrl(url)) return null;
+            if (!UrlUtil.IsHostAllowed(url, _source.ImageHosts)) return null;
 
             byte[] bytes = null;
             try

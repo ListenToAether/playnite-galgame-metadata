@@ -1,4 +1,4 @@
-# 把插件上传到 GitHub（网页操作版）
+﻿# 把插件上传到 GitHub（网页操作版）
 
 上传包：`dist\repo\playnite-galgame-metadata.zip`（39 个文件，约 1.8 MB）
 

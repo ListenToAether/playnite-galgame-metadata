@@ -12,7 +12,6 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Token = $env:GH_TOKEN,
     [string]$Owner = 'ListenToAether',
     [string]$Repo  = 'playnite-galgame-metadata',
     [string]$Branch = 'main',
@@ -24,6 +23,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# GitHub token comes from the environment only (never a plaintext command-line parameter);
+# when absent and a write operation is needed, it is prompted as a SecureString below.
+$Token = $env:GH_TOKEN
 
 $encOwner  = [Uri]::EscapeDataString($Owner)
 $encRepo   = [Uri]::EscapeDataString($Repo)
